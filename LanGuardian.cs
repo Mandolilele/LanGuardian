@@ -295,6 +295,14 @@ namespace LanGuardian
             {"9C:76:0E", "Apple (苹果 Mac)"},
             {"90:09:D0", "群晖 (Synology NAS)"},
             {"00:08:9B", "威联通 (QNAP NAS)"},
+            {"34:6B:5B", "新华三 (H3C)"},
+            {"10:24:07", "华为 (Huawei)"},
+            {"8C:EC:4B", "戴尔 (Dell)"},
+            {"DC:CD:2F", "爱普生 (Epson)"},
+            {"B8:5C:EE", "小度 (百度智能音箱)"},
+            {"64:90:C1", "绿米 (小米智能家居)"},
+            {"28:16:7F", "小米 (Xiaomi / Redmi)"},
+            {"98:F6:21", "小米 (Xiaomi / Redmi)"},
             {"00:15:5D", "Microsoft (Hyper-V)"},
             {"00:0C:29", "VMware 虚拟机"},
             {"00:50:56", "VMware 虚拟机"},
@@ -438,7 +446,7 @@ namespace LanGuardian
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v2.0.1";
+        public const string AppVersion = "v2.0.2";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
@@ -5295,15 +5303,23 @@ function rebuildTopologyGraph(d) {
     }
 
     let shortName = h.alias || (h.hostname ? h.hostname.replace(' (本机)', '') : '');
+    let rawVendor = (h.vendor || '').trim();
+    let shortBrand = '';
+    if (rawVendor && !rawVendor.startsWith('未知') && !rawVendor.startsWith('通用网卡') && !rawVendor.includes('随机隐私MAC') && rawVendor !== '主路由网关') {
+      shortBrand = rawVendor.split('(')[0].split('/')[0].trim();
+      if (shortBrand.length > 10) shortBrand = shortBrand.slice(0, 10) + '…';
+    }
     if (!shortName || shortName === '-') {
-      shortName = (h.vendor || '设备').split(' ')[0];
+      shortName = shortBrand || (rawVendor || '设备').split(' ')[0];
     }
     if (shortName.length > 14) shortName = shortName.slice(0, 14) + '…';
+    const brandTag = (shortBrand && shortBrand.toLowerCase() !== shortName.toLowerCase() && !shortName.toLowerCase().includes(shortBrand.toLowerCase())) ? shortBrand : '';
 
     const nd = {
       id: h.ip,
       label: shortName,
       sub: h.isGhost ? (h.ip + ' · 离线') : h.ip,
+      brand: brandTag,
       role: h.role || 'pc',
       status: st,
       isGhost: !!h.isGhost,
@@ -5889,6 +5905,12 @@ function drawTopologyFrame() {
       ctx.font = '11px Consolas, Monaco, monospace';
       ctx.fillStyle = n.isGhost ? '#94a3b8' : (n.status === 'crit' ? '#fca5a5' : '#94a3b8');
       ctx.fillText(n.sub, n.x, n.y + n.radius + 29);
+
+      if (n.brand) {
+        ctx.font = '10px -apple-system, Microsoft YaHei, sans-serif';
+        ctx.fillStyle = n.isGhost ? '#64748b' : '#7dd3fc';
+        ctx.fillText(n.brand, n.x, n.y + n.radius + 42);
+      }
       ctx.restore();
     });
 
