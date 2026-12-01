@@ -336,7 +336,7 @@ namespace LanGuardian
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v1.8.1";
+        public const string AppVersion = "v1.8.2";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
@@ -821,12 +821,12 @@ namespace LanGuardian
             {
                 var self = GetOrAddHost(adapter.Ip, adapter.Mac);
                 self.Hostname = Dns.GetHostName() + " (本机)";
-            }
-            if (!string.IsNullOrEmpty(adapter.Gateway))
-            {
-                var gw = GetOrAddHost(adapter.Gateway, "");
-                gw.IsGateway = true;
-                if (string.IsNullOrEmpty(gw.Hostname)) gw.Hostname = "默认网关 / 路由器";
+                if (!string.IsNullOrEmpty(adapter.Gateway) && IsInCurrentSubnet(adapter.Gateway))
+                {
+                    var gw = GetOrAddHost(adapter.Gateway, "");
+                    gw.IsGateway = true;
+                    if (string.IsNullOrEmpty(gw.Hostname)) gw.Hostname = "默认网关 / 路由器";
+                }
             }
         }
 
@@ -1946,11 +1946,31 @@ namespace LanGuardian
                                 WriteLog("INFO", string.Format("纯二层网卡 [{0}] 观测到独立物理网段 {1} (原继承 {2})，已自动校准监控网段",
                                     ActiveAdapter.Name, topSub.Key, ActiveCidr));
                                 ActiveCidr = topSub.Key;
+                                ActiveAdapter.Cidr = ActiveCidr;
                                 ParseCidr(ActiveCidr, out SubnetNetUint, out SubnetMaskUint);
-                                // Re-evaluate IsLocalSubnet on existing hosts & clear stale CROSS_SUBNET alerts
-                                foreach (var hh in Hosts.Values)
+                                if (SubnetNetUint != 0 && (string.IsNullOrEmpty(ActiveAdapter.Gateway) || !IsInCurrentSubnet(ActiveAdapter.Gateway)))
                                 {
+                                    ActiveAdapter.Gateway = UintToIp(SubnetNetUint + 1);
+                                }
+                                // Re-evaluate IsLocalSubnet on existing hosts, purge hosts belonging to other local NICs' subnets, & clear stale alerts
+                                foreach (var hh in Hosts.Values.ToList())
+                                {
+                                    if (IsInOtherLocalAdapterSubnet(hh.Ip))
+                                    {
+                                        HostStats _rmH;
+                                        Hosts.TryRemove(hh.Ip, out _rmH);
+                                        GhostHostRecord _rmG;
+                                        Recent24hHosts.TryRemove(hh.Ip, out _rmG);
+                                        AnomalyAlert _rmA;
+                                        Alerts.TryRemove("CROSS_SUBNET_" + hh.Ip, out _rmA);
+                                        continue;
+                                    }
                                     hh.IsLocalSubnet = IsInCurrentSubnet(hh.Ip);
+                                    if (!string.IsNullOrEmpty(ActiveAdapter.Gateway) && string.Equals(hh.Ip, ActiveAdapter.Gateway, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        hh.IsGateway = true;
+                                        if (string.IsNullOrEmpty(hh.Hostname)) hh.Hostname = "默认网关 / 路由器";
+                                    }
                                     if (hh.IsLocalSubnet)
                                     {
                                         AnomalyAlert _rm;
@@ -1962,9 +1982,18 @@ namespace LanGuardian
                     }
 
                     // 1. Check Gateway, DNS, and External WAN Latency & Loss
-                    if (!string.IsNullOrEmpty(ActiveAdapter.Gateway))
+                    bool hasL3RouteToActiveCidr = !string.IsNullOrEmpty(ActiveAdapter.Ip) ||
+                        Adapters.Any(a => !string.IsNullOrEmpty(a.Ip) && string.Equals(a.Cidr, ActiveCidr, StringComparison.OrdinalIgnoreCase));
+                    if (!string.IsNullOrEmpty(ActiveAdapter.Gateway) && hasL3RouteToActiveCidr)
                     {
                         GatewayLatencyMs = PingHost(ActiveAdapter.Gateway, 1000, out GatewayLossPct);
+                    }
+                    else
+                    {
+                        GatewayLatencyMs = 0;
+                        GatewayLossPct = 0;
+                        AnomalyAlert _rmGw;
+                        Alerts.TryRemove("GW_DEGRADED", out _rmGw);
                     }
                     string dnsTarget = !string.IsNullOrEmpty(ActiveAdapter.Dns) ? ActiveAdapter.Dns : "223.5.5.5";
                     double dnsLoss;
@@ -2034,8 +2063,8 @@ namespace LanGuardian
                         if (cycle == 0) ReadSystemArpTable(false);
                     }
 
-                    // 3. In L2 mirror mode, passive capture sees all LAN traffic; only sweep once at startup to avoid self-generated ARP noise
-                    if (cycle == 0 || (!ActiveAdapter.IsMirrorCandidate && cycle % 12 == 0))
+                    // 3. In L2 IP-less mirror mode, skip SendARP (OS would route it out the other physical NIC!)
+                    if (!string.IsNullOrEmpty(ActiveAdapter.Ip) && (cycle == 0 || (!ActiveAdapter.IsMirrorCandidate && cycle % 12 == 0)))
                     {
                         Task.Run(() => SweepCurrentSubnet());
                     }
@@ -2087,12 +2116,12 @@ namespace LanGuardian
                     string output = p.StandardOutput.ReadToEnd();
                     p.WaitForExit(3000);
                     var lines = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                    // Determine physical interface IP to filter `arp -a` sections (avoid reading ZeroTier / VPN sections when active NIC is IP-less mirror)
+                    // Determine physical interface IP to filter `arp -a` sections; never fall back to another NIC's different subnet
                     string targetArpIfaceIp = !string.IsNullOrEmpty(ActiveAdapter.Ip)
                         ? ActiveAdapter.Ip
                         : (Adapters.FirstOrDefault(a => !string.IsNullOrEmpty(a.Ip) && string.Equals(a.Cidr, ActiveCidr, StringComparison.OrdinalIgnoreCase))?.Ip
-                           ?? Adapters.FirstOrDefault(a => !string.IsNullOrEmpty(a.Ip))?.Ip
                            ?? "");
+                    if (string.IsNullOrEmpty(targetArpIfaceIp)) return;
                     bool inActiveInterfaceSection = false;
 
                     foreach (var line in lines)
