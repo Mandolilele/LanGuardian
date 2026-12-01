@@ -293,6 +293,8 @@ namespace LanGuardian
             {"70:B5:E8", "联发科 / 无线网卡"},
             {"78:55:36", "Realtek / 有线网卡"},
             {"9C:76:0E", "Apple (苹果 Mac)"},
+            {"90:09:D0", "群晖 (Synology NAS)"},
+            {"00:08:9B", "威联通 (QNAP NAS)"},
             {"00:15:5D", "Microsoft (Hyper-V)"},
             {"00:0C:29", "VMware 虚拟机"},
             {"00:50:56", "VMware 虚拟机"},
@@ -436,7 +438,7 @@ namespace LanGuardian
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v2.0.0";
+        public const string AppVersion = "v2.0.1";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
@@ -1523,36 +1525,54 @@ namespace LanGuardian
                 ProcessDhcpPacket(ds, buf, udpDataOffset, udpDataLen, srcIp, srcMac, srcHost);
             }
 
-            // 2. DNS / mDNS / LLMNR query extraction (port 53, 5353, 5355)
-            if ((dstPort == 53 || dstPort == 5353 || srcPort == 5353 || dstPort == 5355 || srcPort == 5355) && udpDataLen >= 12)
+            // 2. DNS / mDNS / LLMNR query & announcement extraction (port 53, 5353, 5355)
+            if ((dstPort == 53 || dstPort == 5353 || srcPort == 5353 || dstPort == 5355 || srcPort == 5355) && udpDataLen >= 12 && srcHost != null)
             {
-                string qname = TryExtractDnsQName(buf, udpDataOffset, udpDataLen);
-                if (!string.IsNullOrEmpty(qname) && srcHost != null)
+                bool isDnsResponse = (buf[udpDataOffset + 2] & 0x80) != 0;
+                if (dstPort == 5353 || srcPort == 5353)
                 {
-                    Interlocked.Increment(ref srcHost.DnsQueryPkts);
-                    if (dstPort == 5353 || srcPort == 5353)
+                    // In mDNS (RFC 6762), ONLY responses/announcements (QR=1, ANCOUNT>=1) identify the sender's own hostname!
+                    // Queries (QR=0) are asking for SOMEONE ELSE's name and must NEVER be assigned as srcHost.Hostname.
+                    if (isDnsResponse)
                     {
-                        if (qname.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+                        string ansName = TryExtractMdnsAnswerHost(buf, udpDataOffset, udpDataLen);
+                        if (!string.IsNullOrEmpty(ansName))
                         {
-                            string baseName = qname.Substring(0, qname.Length - 6);
-                            if (!baseName.StartsWith("_") && !baseName.Contains("._tcp") && !baseName.Contains("._udp") && baseName.Length >= 2)
-                            {
-                                if (string.IsNullOrEmpty(srcHost.Hostname)) srcHost.Hostname = baseName;
-                                if (IsValidUnicastMac(srcHost.Mac)) MacToObservedHostname[srcHost.Mac] = baseName;
-                            }
-                        }
-                    }
-                    else if (dstPort == 5355 || srcPort == 5355)
-                    {
-                        string clean = qname.Split('.')[0];
-                        if (!string.IsNullOrEmpty(clean) && clean.Length >= 2 && clean.Length <= 32)
-                        {
-                            srcHost.AddActivity("LLMNR: " + clean);
+                            if (string.IsNullOrEmpty(srcHost.Hostname)) srcHost.Hostname = ansName;
+                            if (IsValidUnicastMac(srcHost.Mac)) MacToObservedHostname[srcHost.Mac] = ansName;
                         }
                     }
                     else
                     {
-                        srcHost.AddActivity("DNS: " + qname);
+                        string qname = TryExtractDnsQName(buf, udpDataOffset, udpDataLen);
+                        if (!string.IsNullOrEmpty(qname) && qname.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string baseName = qname.Substring(0, qname.Length - 6);
+                            if (!baseName.StartsWith("_") && !baseName.Contains("._tcp") && !baseName.Contains("._udp") && baseName.Length >= 2)
+                            {
+                                srcHost.AddActivity("mDNS查询: " + baseName);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    string qname = TryExtractDnsQName(buf, udpDataOffset, udpDataLen);
+                    if (!string.IsNullOrEmpty(qname))
+                    {
+                        Interlocked.Increment(ref srcHost.DnsQueryPkts);
+                        if (dstPort == 5355 || srcPort == 5355)
+                        {
+                            string clean = qname.Split('.')[0];
+                            if (!string.IsNullOrEmpty(clean) && clean.Length >= 2 && clean.Length <= 32)
+                            {
+                                srcHost.AddActivity("LLMNR: " + clean);
+                            }
+                        }
+                        else
+                        {
+                            srcHost.AddActivity("DNS: " + qname);
+                        }
                     }
                 }
             }
@@ -2772,6 +2792,67 @@ namespace LanGuardian
         }
 
         // Helpers
+        private static string TryExtractMdnsAnswerHost(byte[] buf, int offset, int len)
+        {
+            try
+            {
+                if (len < 16) return "";
+                ushort qdcount = (ushort)((buf[offset + 4] << 8) | buf[offset + 5]);
+                ushort ancount = (ushort)((buf[offset + 6] << 8) | buf[offset + 7]);
+                if (ancount == 0 || qdcount > 10) return "";
+                int pos = offset + 12;
+                int end = offset + len;
+                // Skip question section if present
+                for (int q = 0; q < qdcount && pos < end; q++)
+                {
+                    while (pos < end)
+                    {
+                        byte l = buf[pos++];
+                        if (l == 0) break;
+                        if ((l & 0xC0) == 0xC0) { pos++; break; }
+                        pos += l;
+                    }
+                    pos += 4; // QTYPE + QCLASS
+                }
+                if (pos >= end) return "";
+                // Parse first answer record's owner name (follows pointer if compressed)
+                var sb = new StringBuilder();
+                int p = pos;
+                int jumps = 0;
+                while (p < end && jumps < 16)
+                {
+                    byte l = buf[p];
+                    if (l == 0) break;
+                    if ((l & 0xC0) == 0xC0)
+                    {
+                        if (p + 1 >= end) break;
+                        int ptr = ((l & 0x3F) << 8) | buf[p + 1];
+                        if (offset + ptr >= end) break;
+                        p = offset + ptr;
+                        jumps++;
+                        continue;
+                    }
+                    p++;
+                    if (p + l > end) break;
+                    if (sb.Length > 0) sb.Append('.');
+                    sb.Append(Encoding.UTF8.GetString(buf, p, l));
+                    p += l;
+                    jumps++;
+                }
+                string name = sb.ToString();
+                if (name.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+                {
+                    string baseName = name.Substring(0, name.Length - 6);
+                    if (!baseName.StartsWith("_") && !baseName.Contains("._tcp") && !baseName.Contains("._udp") && baseName.Length >= 2 && baseName.Length <= 48)
+                    {
+                        return baseName;
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
         private static string TryExtractDnsQName(byte[] buf, int offset, int len)
         {
             try
@@ -4144,7 +4225,6 @@ tr:hover { background: rgba(56,189,248,0.08); }
       <span style='font-size:12px;color:var(--muted);'>当前卡 CIDR:</span>
       <input id='cidrInput' type='text' placeholder='如 192.168.100.0/24' style='width:140px;padding:4px 8px;font-size:12.5px;'>
       <button style='padding:4px 10px;font-size:12px;' onclick='applyCidrOnly()' title='仅修改当前选中网卡的目标网段'>应用到当前卡</button>
-      <button class='secondary' style='padding:4px 10px;font-size:12px;' onclick='resetAllStats()' title='仅重置当前选中网卡的独立数据集'>🔄 重置当前卡</button>
     </div>
   </div>
 </div>
