@@ -336,7 +336,7 @@ namespace LanGuardian
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v1.8.0";
+        public const string AppVersion = "v1.8.1";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
@@ -807,9 +807,13 @@ namespace LanGuardian
             }
         }
 
-        public void SetActiveAdapter(AdapterInfo adapter, string overrideCidr)
+        private string _lastPrimaryIpSig = "";
+        private volatile bool _manualCidrOverride = false;
+
+        public void SetActiveAdapter(AdapterInfo adapter, string overrideCidr, bool isManualOverride = false)
         {
             ActiveAdapter = adapter;
+            _manualCidrOverride = isManualOverride && !string.IsNullOrEmpty(overrideCidr);
             ActiveCidr = !string.IsNullOrEmpty(overrideCidr) ? overrideCidr : adapter.Cidr;
             ParseCidr(ActiveCidr, out SubnetNetUint, out SubnetMaskUint);
 
@@ -1900,7 +1904,7 @@ namespace LanGuardian
                 }
                 try
                 {
-                    // 0. If adapters were not ready at boot time, re-discover until active CIDR & adapter are ready
+                    // 0. Detect physical network move / IP change automatically (every 15s) or initial adapter discovery
                     if (Adapters.Count == 0 || string.IsNullOrEmpty(ActiveCidr) || string.IsNullOrEmpty(ActiveAdapter.Id))
                     {
                         RefreshAdapters();
@@ -1910,6 +1914,49 @@ namespace LanGuardian
                             if (!string.IsNullOrEmpty(ActiveAdapter.Id))
                             {
                                 RestartPacketCapture();
+                            }
+                        }
+                    }
+                    else if (cycle > 0 && cycle % 3 == 0)
+                    {
+                        // Check if primary physical NIC IP/CIDR changed (machine moved to a new network without rebooting)
+                        string curSig = GetPrimaryPhysicalIpSignature();
+                        if (!string.IsNullOrEmpty(_lastPrimaryIpSig) && !string.IsNullOrEmpty(curSig) && !string.Equals(_lastPrimaryIpSig, curSig, StringComparison.OrdinalIgnoreCase))
+                        {
+                            WriteLog("INFO", string.Format("检测到物理网卡网段变更 ({0} -> {1})，自动重置旧网段缓存并重新识别", _lastPrimaryIpSig, curSig));
+                            _lastPrimaryIpSig = curSig;
+                            _manualCidrOverride = false;
+                            ResetAllStats();
+                            RestartPacketCapture();
+                        }
+                        else if (string.IsNullOrEmpty(_lastPrimaryIpSig) && !string.IsNullOrEmpty(curSig))
+                        {
+                            _lastPrimaryIpSig = curSig;
+                        }
+
+                        // Auto-calibrate IP-less L2 NIC's ActiveCidr to its own dominant observed subnet when connected to a separate physical network
+                        NicLiveStats activeNs;
+                        if (!_manualCidrOverride && string.IsNullOrEmpty(ActiveAdapter.Ip) &&
+                            NicStats.TryGetValue(ActiveAdapter.Id, out activeNs) && activeNs.ObservedSubnets.Count > 0)
+                        {
+                            var topSub = activeNs.ObservedSubnets.OrderByDescending(kv => kv.Value).FirstOrDefault();
+                            if (!string.IsNullOrEmpty(topSub.Key) && topSub.Value >= 8 &&
+                                !string.Equals(topSub.Key, ActiveCidr, StringComparison.OrdinalIgnoreCase))
+                            {
+                                WriteLog("INFO", string.Format("纯二层网卡 [{0}] 观测到独立物理网段 {1} (原继承 {2})，已自动校准监控网段",
+                                    ActiveAdapter.Name, topSub.Key, ActiveCidr));
+                                ActiveCidr = topSub.Key;
+                                ParseCidr(ActiveCidr, out SubnetNetUint, out SubnetMaskUint);
+                                // Re-evaluate IsLocalSubnet on existing hosts & clear stale CROSS_SUBNET alerts
+                                foreach (var hh in Hosts.Values)
+                                {
+                                    hh.IsLocalSubnet = IsInCurrentSubnet(hh.Ip);
+                                    if (hh.IsLocalSubnet)
+                                    {
+                                        AnomalyAlert _rm;
+                                        Alerts.TryRemove("CROSS_SUBNET_" + hh.Ip, out _rm);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1997,6 +2044,30 @@ namespace LanGuardian
                 catch { }
                 Thread.Sleep(5000);
             }
+        }
+
+        private static string GetPrimaryPhysicalIpSignature()
+        {
+            try
+            {
+                var parts = new List<string>();
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    if (IsVirtualAdapter(ni.Name, ni.Description)) continue;
+                    var ipProps = ni.GetIPProperties();
+                    var ipv4 = ipProps.UnicastAddresses.FirstOrDefault(u => u.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(u.Address));
+                    if (ipv4 != null)
+                    {
+                        string ip = ipv4.Address.ToString();
+                        if (!ip.StartsWith("169.254.")) parts.Add(ni.Id + "=" + ip);
+                    }
+                }
+                parts.Sort(StringComparer.OrdinalIgnoreCase);
+                return string.Join(";", parts);
+            }
+            catch { return ""; }
         }
 
         public void ReadSystemArpTable(bool enrichOnly = false)
@@ -3258,12 +3329,12 @@ namespace LanGuardian
                             if (found != null)
                             {
                                 MonitorEngine.SaveAdapterPreference(found.Id);
-                                _engine.SetActiveAdapter(found, cidr);
+                                _engine.SetActiveAdapter(found, cidr, !string.IsNullOrEmpty(cidr));
                                 _engine.RestartPacketCapture();
                             }
                             else if (!string.IsNullOrEmpty(cidr))
                             {
-                                _engine.SetActiveAdapter(_engine.ActiveAdapter, cidr);
+                                _engine.SetActiveAdapter(_engine.ActiveAdapter, cidr, true);
                             }
                             SendJson(stream, "{\"ok\":true}");
                         }
