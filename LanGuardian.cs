@@ -296,6 +296,9 @@ namespace LanGuardian
             {"90:09:D0", "群晖 (Synology NAS)"},
             {"00:08:9B", "威联通 (QNAP NAS)"},
             {"34:6B:5B", "新华三 (H3C)"},
+            {"5C:C9:99", "新华三 (H3C AP)"},
+            {"EC:DA:59", "新华三 (H3C AP)"},
+            {"00:DD:B6", "新华三 (H3C AP)"},
             {"10:24:07", "华为 (Huawei)"},
             {"8C:EC:4B", "戴尔 (Dell)"},
             {"DC:CD:2F", "爱普生 (Epson)"},
@@ -446,7 +449,7 @@ namespace LanGuardian
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v2.0.2";
+        public const string AppVersion = "v2.0.3";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
@@ -2198,6 +2201,10 @@ namespace LanGuardian
                                     {
                                         hh.IsGateway = true;
                                         if (string.IsNullOrEmpty(hh.Hostname)) hh.Hostname = "默认网关 / 路由器";
+                                        if (IsValidUnicastMac(hh.Mac))
+                                        {
+                                            ds.GatewayMac = hh.Mac;
+                                        }
                                     }
                                     if (hh.IsLocalSubnet)
                                     {
@@ -2205,6 +2212,7 @@ namespace LanGuardian
                                         ds.Alerts.TryRemove("CROSS_SUBNET_" + hh.Ip, out _rm);
                                     }
                                 }
+                                if (!string.IsNullOrEmpty(ds.GatewayMac)) ScrubGatewayMacFromEndpoints(ds);
                             }
                         }
 
@@ -2659,7 +2667,7 @@ namespace LanGuardian
             string n = (h.Hostname ?? "").ToUpperInvariant();
 
             if (v.Contains("QNAP") || v.Contains("SYNOLOGY") || v.Contains("NAS") || n.Contains("NAS")) return "nas";
-            if (v.Contains("NETGEAR") || v.Contains("网件") || v.Contains("TP-LINK") || v.Contains("WAYOS") || n.Contains("WNDR") || n.Contains("TL-W")) return "netdev";
+            if (v.Contains("NETGEAR") || v.Contains("网件") || v.Contains("TP-LINK") || v.Contains("WAYOS") || v.Contains("H3C") || v.Contains("新华三") || n.Contains("WNDR") || n.Contains("TL-W")) return "netdev";
             if (v.Contains("创米") || v.Contains("领普") || v.Contains("海康") || n.Contains("CAMERA") || n.Contains("DOORBELL") || n.Contains("IPC")) return "camera";
             if (v.Contains("移动终端") || v.Contains("小米") || v.Contains("华为") || n.Contains("REDMI") || n.Contains("XIAOMI") || n.Contains("OPPO") || n.Contains("VIVO") || n.Contains("IPHONE") || n.Contains("IPAD") || n.Contains("ANDROID") || n.Contains("HUAWEI") || n.Contains("HONOR") || n.Contains("GALAXY") || n.Contains("PIXEL")) return "mobile";
             return "pc";
@@ -2707,6 +2715,29 @@ namespace LanGuardian
             };
         }
 
+        private void ScrubGatewayMacFromEndpoints(NicDataset ds)
+        {
+            if (ds == null || string.IsNullOrEmpty(ds.GatewayMac)) return;
+            foreach (var h in ds.Hosts.Values)
+            {
+                bool isGw = h.IsGateway || string.Equals(h.Ip, ds.Adapter.Gateway, StringComparison.OrdinalIgnoreCase);
+                if (isGw) continue;
+                DateTime _dt;
+                h.SeenMacs.TryRemove(ds.GatewayMac, out _dt);
+                if (string.Equals(h.Mac, ds.GatewayMac, StringComparison.OrdinalIgnoreCase))
+                {
+                    string realMac = h.SeenMacs.Keys.FirstOrDefault(m => !string.Equals(m, ds.GatewayMac, StringComparison.OrdinalIgnoreCase)) ?? "";
+                    h.Mac = realMac;
+                    h.Vendor = !string.IsNullOrEmpty(realMac) ? OuiDb.Lookup(realMac) : "未知设备";
+                }
+                if (h.SeenMacs.Count <= 1)
+                {
+                    AnomalyAlert _rm;
+                    ds.Alerts.TryRemove("ARP_CONFLICT_" + h.Ip, out _rm);
+                }
+            }
+        }
+
         public HostStats GetOrAddHost(NicDataset ds, string ip, string mac, bool touchLastSeen = true)
         {
             if (ds == null) ds = ActiveDataset;
@@ -2727,7 +2758,9 @@ namespace LanGuardian
             {
                 if (isGwHost)
                 {
+                    bool gwMacChanged = !string.Equals(ds.GatewayMac, normMac, StringComparison.OrdinalIgnoreCase);
                     ds.GatewayMac = normMac;
+                    if (gwMacChanged) ScrubGatewayMacFromEndpoints(ds);
                 }
                 // In port-mirroring mode, router-forwarded L3 packets carry the gateway MAC; do not attribute them to LAN hosts
                 bool isForeignGwMac = !isGwHost && !string.IsNullOrEmpty(ds.GatewayMac) &&
