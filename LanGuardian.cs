@@ -317,36 +317,132 @@ namespace LanGuardian
         }
     }
 
-    public class NicLiveStats
+    public class NicDataset
     {
-        public string Id = "";
-        public string Name = "";
-        public string Ip = "";
-        public string Cidr = "";
-        public bool IsMirror = false;
-        public long TotalPkts = 0;
-        public long TotalBytes = 0;
+        public string Id { get { return Adapter != null ? Adapter.Id : ""; } }
+        public AdapterInfo Adapter = new AdapterInfo();
+        public string ActiveCidr = "";
+        public uint SubnetNetUint = 0;
+        public uint SubnetMaskUint = 0;
+        public volatile bool ManualCidrOverride = false;
+        public string GatewayMac = "";
+        public string CaptureEngineName = "初始化中...";
+
+        public bool LastIsUp = true;
+        public string LastIpSig = "";
+
+        public volatile int CaptureGen = 0;
+        public IntPtr PcapHandle = IntPtr.Zero;
+        public Socket RawSocket = null;
+
+        public ConcurrentDictionary<string, HostStats> Hosts = new ConcurrentDictionary<string, HostStats>(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, GhostHostRecord> Recent24hHosts = new ConcurrentDictionary<string, GhostHostRecord>(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, AnomalyAlert> Alerts = new ConcurrentDictionary<string, AnomalyAlert>(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, FlowLink> ActiveLinks = new ConcurrentDictionary<string, FlowLink>(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentQueue<TrafficPoint> History = new ConcurrentQueue<TrafficPoint>();
+        public ConcurrentQueue<HostTrendPoint> HostTrendHistory = new ConcurrentQueue<HostTrendPoint>();
+
+        public int TrendTick = 55;
+        public int SummaryTick = 0;
+
+        public double GatewayLatencyMs = -1;
+        public double GatewayLossPct = 0;
+        public string UpstreamGatewayIp = "";
+        public double UpstreamLatencyMs = -1;
+        public double DnsLatencyMs = -1;
+        public double WanLatencyMs = -1;
+        public double WanLossPct = 0;
+
+        public long TotalCapturedPackets = 0;
+        public long TotalCapturedBytes = 0;
+        public double CurrentTotalKBps = 0;
+        public double CurrentTotalPps = 0;
+        public double CurrentBcastPps = 0;
+
         public long WinPkts = 0;
         public long WinBytes = 0;
-        public double Pps = 0;
-        public double KBps = 0;
+        public double LivePps = 0;
+        public double LiveKBps = 0;
         public ConcurrentDictionary<string, string> SeenMacToIp = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, int> ObservedSubnets = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        private const int MirrorDedupSize = 1024;
+        private readonly ulong[] _dedupSigs = new ulong[MirrorDedupSize];
+        private readonly long[] _dedupTicks = new long[MirrorDedupSize];
+        private int _dedupCursor = 0;
+        private readonly object _dedupLock = new object();
+
+        public bool IsMirrorDuplicatePacket(ulong sig)
+        {
+            long now = Environment.TickCount & 0x7FFFFFFF;
+            lock (_dedupLock)
+            {
+                for (int i = 0; i < MirrorDedupSize; i++)
+                {
+                    if (_dedupSigs[i] == sig)
+                    {
+                        long diff = (now - _dedupTicks[i]) & 0x7FFFFFFF;
+                        if (diff < 100) return true;
+                    }
+                }
+                _dedupSigs[_dedupCursor] = sig;
+                _dedupTicks[_dedupCursor] = now;
+                _dedupCursor = (_dedupCursor + 1) & (MirrorDedupSize - 1);
+            }
+            return false;
+        }
+
+        public bool IsInSubnet(string ip)
+        {
+            if (SubnetMaskUint == 0 || SubnetNetUint == 0) return false;
+            uint u = MonitorEngine.IpToUint(ip);
+            if (u == 0) return false;
+            return (u & SubnetMaskUint) == SubnetNetUint;
+        }
+
+        public void ApplyCidr(string cidr, bool isManual)
+        {
+            ManualCidrOverride = isManual && !string.IsNullOrEmpty(cidr);
+            ActiveCidr = !string.IsNullOrEmpty(cidr) ? cidr : (Adapter != null ? Adapter.Cidr : "");
+            MonitorEngine.ParseCidr(ActiveCidr, out SubnetNetUint, out SubnetMaskUint);
+        }
+
+        public void ResetData()
+        {
+            Hosts.Clear();
+            Recent24hHosts.Clear();
+            Alerts.Clear();
+            ActiveLinks.Clear();
+            SeenMacToIp.Clear();
+            ObservedSubnets.Clear();
+            TrafficPoint tp;
+            while (History.TryDequeue(out tp)) { }
+            HostTrendPoint htp;
+            while (HostTrendHistory.TryDequeue(out htp)) { }
+            Interlocked.Exchange(ref TotalCapturedPackets, 0);
+            Interlocked.Exchange(ref TotalCapturedBytes, 0);
+            Interlocked.Exchange(ref WinPkts, 0);
+            Interlocked.Exchange(ref WinBytes, 0);
+            CurrentTotalKBps = 0;
+            CurrentTotalPps = 0;
+            CurrentBcastPps = 0;
+            LivePps = 0;
+            LiveKBps = 0;
+            GatewayMac = "";
+            TrendTick = 55;
+            ManualCidrOverride = false;
+        }
     }
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v1.8.2";
+        public const string AppVersion = "v2.0.0";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
         public ConcurrentDictionary<string, DeviceNote> DeviceNotes = new ConcurrentDictionary<string, DeviceNote>(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, string> MacToObservedHostname = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        public ConcurrentDictionary<string, GhostHostRecord> Recent24hHosts = new ConcurrentDictionary<string, GhostHostRecord>(StringComparer.OrdinalIgnoreCase);
-        public ConcurrentQueue<HostTrendPoint> HostTrendHistory = new ConcurrentQueue<HostTrendPoint>();
-        private int _trendTick = 55; // sample first point ~5s after start, then every 60s
         private readonly ConcurrentDictionary<string, DateTime> _lastAlertLogTime = new ConcurrentDictionary<string, DateTime>();
-        private int _summaryTick = 0;
 
         private string ResolveLogDirectory()
         {
@@ -454,76 +550,61 @@ namespace LanGuardian
             catch { return ""; }
         }
         public List<AdapterInfo> Adapters = new List<AdapterInfo>();
-        public AdapterInfo ActiveAdapter = new AdapterInfo();
+        public ConcurrentDictionary<string, NicDataset> Datasets = new ConcurrentDictionary<string, NicDataset>(StringComparer.OrdinalIgnoreCase);
+        public string ActiveAdapterId = "";
+        public bool IsSinglePhysicalNic = false;
+        private readonly NicDataset _fallbackDataset = new NicDataset();
+
+        public NicDataset ActiveDataset
+        {
+            get
+            {
+                NicDataset ds;
+                if (!string.IsNullOrEmpty(ActiveAdapterId) && Datasets.TryGetValue(ActiveAdapterId, out ds)) return ds;
+                var first = Datasets.Values.FirstOrDefault();
+                return first ?? _fallbackDataset;
+            }
+        }
+
+        // Delegating properties to the currently viewed NIC dataset (instant view switching, zero cross-contamination)
+        public AdapterInfo ActiveAdapter { get { return ActiveDataset.Adapter; } }
+        public string ActiveCidr { get { return ActiveDataset.ActiveCidr; } }
+        public uint SubnetNetUint { get { return ActiveDataset.SubnetNetUint; } }
+        public uint SubnetMaskUint { get { return ActiveDataset.SubnetMaskUint; } }
+        public string CaptureEngineName { get { return ActiveDataset.CaptureEngineName; } }
+        public ConcurrentDictionary<string, HostStats> Hosts { get { return ActiveDataset.Hosts; } }
+        public ConcurrentDictionary<string, GhostHostRecord> Recent24hHosts { get { return ActiveDataset.Recent24hHosts; } }
+        public ConcurrentDictionary<string, AnomalyAlert> Alerts { get { return ActiveDataset.Alerts; } }
+        public ConcurrentDictionary<string, FlowLink> ActiveLinks { get { return ActiveDataset.ActiveLinks; } }
+        public ConcurrentQueue<TrafficPoint> History { get { return ActiveDataset.History; } }
+        public ConcurrentQueue<HostTrendPoint> HostTrendHistory { get { return ActiveDataset.HostTrendHistory; } }
+        public double GatewayLatencyMs { get { return ActiveDataset.GatewayLatencyMs; } }
+        public double GatewayLossPct { get { return ActiveDataset.GatewayLossPct; } }
+        public string UpstreamGatewayIp { get { return ActiveDataset.UpstreamGatewayIp; } }
+        public double UpstreamLatencyMs { get { return ActiveDataset.UpstreamLatencyMs; } }
+        public double DnsLatencyMs { get { return ActiveDataset.DnsLatencyMs; } }
+        public double WanLatencyMs { get { return ActiveDataset.WanLatencyMs; } }
+        public double WanLossPct { get { return ActiveDataset.WanLossPct; } }
+        public long TotalCapturedPackets { get { return ActiveDataset.TotalCapturedPackets; } }
+        public long TotalCapturedBytes { get { return ActiveDataset.TotalCapturedBytes; } }
+        public double CurrentTotalKBps { get { return ActiveDataset.CurrentTotalKBps; } }
+        public double CurrentTotalPps { get { return ActiveDataset.CurrentTotalPps; } }
+        public double CurrentBcastPps { get { return ActiveDataset.CurrentBcastPps; } }
+        public string GatewayMac { get { return ActiveDataset.GatewayMac; } }
+
         public List<string> IgnoredLocalSubnets = new List<string>();
         public HashSet<string> LocalHostIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> LocalHostMacs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        public ConcurrentDictionary<string, NicLiveStats> NicStats = new ConcurrentDictionary<string, NicLiveStats>(StringComparer.OrdinalIgnoreCase);
         public volatile bool IsolateCrossWireCheck = false;
         public long CrossWireSyncHits = 0;
         public List<string> CrossWireSharedMacs = new List<string>();
         public bool DualNicSameSegment = true;
-        private IntPtr _secondaryPcapHandle = IntPtr.Zero;
         private readonly ConcurrentDictionary<ulong, Tuple<string, long>> _crossBcastWindow = new ConcurrentDictionary<ulong, Tuple<string, long>>();
-        public uint SubnetNetUint = 0;
-        public uint SubnetMaskUint = 0;
-        public string ActiveCidr = "";
-        public string CaptureEngineName = "初始化中...";
         public bool NpcapAvailable = false;
         public volatile bool IsPaused = false;
 
-        public ConcurrentDictionary<string, HostStats> Hosts = new ConcurrentDictionary<string, HostStats>();
-        public ConcurrentDictionary<string, AnomalyAlert> Alerts = new ConcurrentDictionary<string, AnomalyAlert>();
-        public ConcurrentDictionary<string, FlowLink> ActiveLinks = new ConcurrentDictionary<string, FlowLink>();
-        public ConcurrentQueue<TrafficPoint> History = new ConcurrentQueue<TrafficPoint>();
-
-        public double GatewayLatencyMs = -1;
-        public double GatewayLossPct = 0;
-        public string UpstreamGatewayIp = "";
-        public double UpstreamLatencyMs = -1;
-        public double DnsLatencyMs = -1;
-        public double WanLatencyMs = -1;
-        public double WanLossPct = 0;
-
-        public long TotalCapturedPackets = 0;
-        public long TotalCapturedBytes = 0;
-        public double CurrentTotalKBps = 0;
-        public double CurrentTotalPps = 0;
-        public double CurrentBcastPps = 0;
-
         private volatile bool _running = false;
-        private volatile int _captureGeneration = 0;
-        private IntPtr _activePcapHandle = IntPtr.Zero;
-        private Socket _activeRawSocket = null;
-        public string GatewayMac = "";
         private string _preferredAdapterHint = "";
-
-        // Recent packet ring buffer to deduplicate identical packets mirrored across multiple switch ports
-        private const int MirrorDedupSize = 1024;
-        private readonly ulong[] _dedupSigs = new ulong[MirrorDedupSize];
-        private readonly long[] _dedupTicks = new long[MirrorDedupSize];
-        private int _dedupCursor = 0;
-        private readonly object _dedupLock = new object();
-
-        private bool IsMirrorDuplicatePacket(ulong sig)
-        {
-            long now = Environment.TickCount & 0x7FFFFFFF;
-            lock (_dedupLock)
-            {
-                for (int i = 0; i < MirrorDedupSize; i++)
-                {
-                    if (_dedupSigs[i] == sig)
-                    {
-                        long diff = (now - _dedupTicks[i]) & 0x7FFFFFFF;
-                        if (diff < 100) return true;
-                    }
-                }
-                _dedupSigs[_dedupCursor] = sig;
-                _dedupTicks[_dedupCursor] = now;
-                _dedupCursor = (_dedupCursor + 1) & (MirrorDedupSize - 1);
-            }
-            return false;
-        }
 
         private static string GetConfigPath()
         {
@@ -759,14 +840,25 @@ namespace LanGuardian
                 });
             }
 
-            // Inherit fallback CIDR & Gateway for mirror NICs that have 169.254.x.x or no IP
-            var primary = list.FirstOrDefault(a => !string.IsNullOrEmpty(a.Gateway) && !string.IsNullOrEmpty(a.Cidr));
-            if (primary != null)
+            // Single-NIC protection: if machine only has 1 physical NIC, it must NOT be treated as an IP-less mirror NIC
+            IsSinglePhysicalNic = (list.Count <= 1);
+            if (IsSinglePhysicalNic)
             {
                 foreach (var a in list)
                 {
-                    if (string.IsNullOrEmpty(a.Cidr)) a.Cidr = primary.Cidr;
-                    if (string.IsNullOrEmpty(a.Gateway)) a.Gateway = primary.Gateway;
+                    a.IsMirrorCandidate = false;
+                }
+            }
+            else
+            {
+                // Multi-NIC: give IP-less mirror NIC an initial fallback CIDR hint (never inherit primary's Gateway so separate L2 segments stay pure)
+                var primary = list.FirstOrDefault(a => !string.IsNullOrEmpty(a.Gateway) && !string.IsNullOrEmpty(a.Cidr));
+                if (primary != null)
+                {
+                    foreach (var a in list)
+                    {
+                        if (string.IsNullOrEmpty(a.Cidr)) a.Cidr = primary.Cidr;
+                    }
                 }
             }
 
@@ -774,6 +866,62 @@ namespace LanGuardian
             LocalHostIps = localIps;
             LocalHostMacs = localMacs;
             Adapters = list;
+            SyncDatasetsWithAdapters();
+        }
+
+        private void SyncDatasetsWithAdapters()
+        {
+            foreach (var a in Adapters)
+            {
+                NicDataset ds;
+                if (!Datasets.TryGetValue(a.Id, out ds))
+                {
+                    ds = new NicDataset
+                    {
+                        Adapter = a,
+                        LastIsUp = a.IsUp,
+                        LastIpSig = (a.Ip ?? "") + "|" + (a.Cidr ?? "")
+                    };
+                    ds.ApplyCidr(a.Cidr, false);
+                    Datasets[a.Id] = ds;
+                    SeedDatasetLocalAndGateway(ds);
+                }
+                else
+                {
+                    // Preserve auto-calibrated CIDR & Gateway on IP-less mirror NICs
+                    bool keepCalibrated = string.IsNullOrEmpty(a.Ip) && !string.IsNullOrEmpty(ds.ActiveCidr);
+                    string savedGw = ds.Adapter != null ? ds.Adapter.Gateway : "";
+                    ds.Adapter = a;
+                    if (keepCalibrated)
+                    {
+                        ds.Adapter.Cidr = ds.ActiveCidr;
+                        if (!string.IsNullOrEmpty(savedGw) && ds.IsInSubnet(savedGw))
+                        {
+                            ds.Adapter.Gateway = savedGw;
+                        }
+                    }
+                    else if (!ds.ManualCidrOverride && !string.IsNullOrEmpty(a.Cidr))
+                    {
+                        ds.ApplyCidr(a.Cidr, false);
+                    }
+                }
+            }
+        }
+
+        private void SeedDatasetLocalAndGateway(NicDataset ds)
+        {
+            if (ds == null || ds.Adapter == null) return;
+            if (!string.IsNullOrEmpty(ds.Adapter.Ip))
+            {
+                var self = GetOrAddHost(ds, ds.Adapter.Ip, ds.Adapter.Mac);
+                self.Hostname = Dns.GetHostName() + " (本机)";
+                if (!string.IsNullOrEmpty(ds.Adapter.Gateway) && ds.IsInSubnet(ds.Adapter.Gateway))
+                {
+                    var gw = GetOrAddHost(ds, ds.Adapter.Gateway, "");
+                    gw.IsGateway = true;
+                    if (string.IsNullOrEmpty(gw.Hostname)) gw.Hostname = "默认网关 / 路由器";
+                }
+            }
         }
 
         public void SelectBestAdapter(string preferred)
@@ -786,12 +934,12 @@ namespace LanGuardian
                     (!string.IsNullOrEmpty(a.Ip) && string.Equals(a.Ip, preferred, StringComparison.OrdinalIgnoreCase)) ||
                     a.Name.IndexOf(preferred, StringComparison.OrdinalIgnoreCase) >= 0);
             }
-            if (chosen == null && NpcapAvailable)
+            if (chosen == null && NpcapAvailable && !IsSinglePhysicalNic)
             {
                 // Auto-select connected L2 mirror NIC if present alongside a primary uplink NIC
                 chosen = Adapters.FirstOrDefault(a =>
                     a.IsMirrorCandidate && a.IsUp &&
-                    !string.IsNullOrEmpty(a.Cidr) && !string.IsNullOrEmpty(a.PcapDeviceName));
+                    !string.IsNullOrEmpty(a.PcapDeviceName));
             }
             if (chosen == null)
             {
@@ -803,30 +951,41 @@ namespace LanGuardian
             }
             if (chosen != null)
             {
-                SetActiveAdapter(chosen, chosen.Cidr);
+                SetActiveAdapter(chosen, chosen.Cidr, false);
             }
         }
 
-        private string _lastPrimaryIpSig = "";
-        private volatile bool _manualCidrOverride = false;
-
         public void SetActiveAdapter(AdapterInfo adapter, string overrideCidr, bool isManualOverride = false)
         {
-            ActiveAdapter = adapter;
-            _manualCidrOverride = isManualOverride && !string.IsNullOrEmpty(overrideCidr);
-            ActiveCidr = !string.IsNullOrEmpty(overrideCidr) ? overrideCidr : adapter.Cidr;
-            ParseCidr(ActiveCidr, out SubnetNetUint, out SubnetMaskUint);
-
-            if (!string.IsNullOrEmpty(adapter.Ip))
+            if (adapter == null) return;
+            ActiveAdapterId = adapter.Id;
+            NicDataset ds;
+            if (!Datasets.TryGetValue(adapter.Id, out ds))
             {
-                var self = GetOrAddHost(adapter.Ip, adapter.Mac);
-                self.Hostname = Dns.GetHostName() + " (本机)";
-                if (!string.IsNullOrEmpty(adapter.Gateway) && IsInCurrentSubnet(adapter.Gateway))
+                ds = new NicDataset
                 {
-                    var gw = GetOrAddHost(adapter.Gateway, "");
-                    gw.IsGateway = true;
-                    if (string.IsNullOrEmpty(gw.Hostname)) gw.Hostname = "默认网关 / 路由器";
+                    Adapter = adapter,
+                    LastIsUp = adapter.IsUp,
+                    LastIpSig = (adapter.Ip ?? "") + "|" + (adapter.Cidr ?? "")
+                };
+                ds.ApplyCidr(overrideCidr, isManualOverride);
+                Datasets[adapter.Id] = ds;
+                SeedDatasetLocalAndGateway(ds);
+            }
+            else if (isManualOverride && !string.IsNullOrEmpty(overrideCidr))
+            {
+                ds.ApplyCidr(overrideCidr, true);
+                ds.Adapter.Cidr = ds.ActiveCidr;
+                foreach (var hh in ds.Hosts.Values)
+                {
+                    hh.IsLocalSubnet = ds.IsInSubnet(hh.Ip);
+                    if (hh.IsLocalSubnet)
+                    {
+                        AnomalyAlert _rm;
+                        ds.Alerts.TryRemove("CROSS_SUBNET_" + hh.Ip, out _rm);
+                    }
                 }
+                WriteLog("INFO", string.Format("网卡 [{0}] 手动指定目标网段为 {1}", ds.Adapter.Name, ds.ActiveCidr));
             }
         }
 
@@ -836,10 +995,11 @@ namespace LanGuardian
             IsPaused = next;
             if (IsPaused)
             {
-                Interlocked.Increment(ref _captureGeneration);
-                try { if (_activePcapHandle != IntPtr.Zero) { NativeWin.pcap_close(_activePcapHandle); _activePcapHandle = IntPtr.Zero; } } catch { }
-                try { if (_activeRawSocket != null) { _activeRawSocket.Close(); _activeRawSocket = null; } } catch { }
-                CaptureEngineName = "⏸️ 监控已暂停 (点击顶部【恢复监控】可随时继续抓包)";
+                foreach (var ds in Datasets.Values)
+                {
+                    StopCaptureForDataset(ds);
+                    ds.CaptureEngineName = "⏸️ 监控已暂停 (点击顶部【恢复】可随时继续抓包)";
+                }
             }
             else
             {
@@ -847,126 +1007,112 @@ namespace LanGuardian
             }
         }
 
-        public void ResetAllStats()
+        public void ResetDataset(NicDataset ds, string reason, bool restartCapture = true)
         {
-            WriteLog("INFO", "用户执行【重置显示数据】（仅清空前端实时展示缓存，按天日志文件完整保留）");
-            Hosts.Clear();
-            Alerts.Clear();
-            ActiveLinks.Clear();
-            TrafficPoint _;
-            while (History.TryDequeue(out _)) { }
-            Interlocked.Exchange(ref TotalCapturedPackets, 0);
-            Interlocked.Exchange(ref TotalCapturedBytes, 0);
-            CurrentTotalKBps = 0;
-            CurrentTotalPps = 0;
-            CurrentBcastPps = 0;
-            RefreshAdapters();
-            SetActiveAdapter(ActiveAdapter, ActiveCidr);
+            if (ds == null) return;
+            WriteLog("INFO", string.Format("重置网卡 [{0}] 独立数据集 ({1})（按天日志文件完整保留）", ds.Adapter.Name, reason));
+            ds.ResetData();
+            if (!string.IsNullOrEmpty(ds.Adapter.Ip))
+            {
+                ds.ApplyCidr(ds.Adapter.Cidr, false);
+                SeedDatasetLocalAndGateway(ds);
+            }
+            else
+            {
+                ds.Adapter.Gateway = "";
+                ds.ApplyCidr(ds.Adapter.Cidr, false);
+            }
+            if (restartCapture && !IsPaused && ds.Adapter.IsUp)
+            {
+                StartCaptureForDataset(ds);
+            }
+        }
+
+        public void ResetAllStats(bool allNics = false)
+        {
+            if (allNics)
+            {
+                WriteLog("INFO", "用户执行【全部重置】（清空所有物理网卡独立数据集，按天日志文件完整保留）");
+                _crossBcastWindow.Clear();
+                CrossWireSyncHits = 0;
+                CrossWireSharedMacs = new List<string>();
+                RefreshAdapters();
+                foreach (var ds in Datasets.Values)
+                {
+                    ds.ResetData();
+                    if (!string.IsNullOrEmpty(ds.Adapter.Ip))
+                    {
+                        ds.ApplyCidr(ds.Adapter.Cidr, false);
+                        SeedDatasetLocalAndGateway(ds);
+                    }
+                    else
+                    {
+                        ds.Adapter.Gateway = "";
+                        ds.ApplyCidr(ds.Adapter.Cidr, false);
+                    }
+                }
+                RestartPacketCapture();
+            }
+            else
+            {
+                ResetDataset(ActiveDataset, "用户手动重置当前网卡", false);
+            }
+        }
+
+        private void StopCaptureForDataset(NicDataset ds)
+        {
+            if (ds == null) return;
+            Interlocked.Increment(ref ds.CaptureGen);
+            try
+            {
+                if (ds.PcapHandle != IntPtr.Zero)
+                {
+                    NativeWin.pcap_close(ds.PcapHandle);
+                    ds.PcapHandle = IntPtr.Zero;
+                }
+            }
+            catch { }
+            try
+            {
+                if (ds.RawSocket != null)
+                {
+                    ds.RawSocket.Close();
+                    ds.RawSocket = null;
+                }
+            }
+            catch { }
+        }
+
+        private void StartCaptureForDataset(NicDataset ds)
+        {
+            if (ds == null || IsPaused) return;
+            StopCaptureForDataset(ds);
+            if (!ds.Adapter.IsUp)
+            {
+                ds.CaptureEngineName = "🔌 网线未连接 (插入网线后将自动重置并开始识别)";
+                return;
+            }
+            int gen = Interlocked.Increment(ref ds.CaptureGen);
+            Task.Run(() => CaptureWorker(ds, gen));
         }
 
         public void RestartPacketCapture()
         {
             if (IsPaused) return;
-            int gen = Interlocked.Increment(ref _captureGeneration);
-            try
-            {
-                if (_activePcapHandle != IntPtr.Zero)
-                {
-                    NativeWin.pcap_close(_activePcapHandle);
-                    _activePcapHandle = IntPtr.Zero;
-                }
-            }
-            catch { }
-            try
-            {
-                if (_secondaryPcapHandle != IntPtr.Zero)
-                {
-                    NativeWin.pcap_close(_secondaryPcapHandle);
-                    _secondaryPcapHandle = IntPtr.Zero;
-                }
-            }
-            catch { }
-            try
-            {
-                if (_activeRawSocket != null)
-                {
-                    _activeRawSocket.Close();
-                    _activeRawSocket = null;
-                }
-            }
-            catch { }
-
-            NicStats.Clear();
             _crossBcastWindow.Clear();
             CrossWireSyncHits = 0;
             CrossWireSharedMacs = new List<string>();
-            foreach (var a in Adapters)
+            foreach (var ds in Datasets.Values)
             {
-                NicStats[a.Id] = new NicLiveStats
-                {
-                    Id = a.Id,
-                    Name = a.Name,
-                    Ip = a.Ip,
-                    Cidr = a.Cidr,
-                    IsMirror = a.IsMirrorCandidate
-                };
-            }
-
-            Task.Run(() => CaptureWorker(gen));
-
-            // Launch concurrent L2 listener on the second physical NIC (if present) for dual-segment & cross-wire detection
-            if (NpcapAvailable && Adapters.Count >= 2)
-            {
-                var secondary = Adapters.FirstOrDefault(a =>
-                    !string.Equals(a.Id, ActiveAdapter.Id, StringComparison.OrdinalIgnoreCase) &&
-                    a.IsUp && !string.IsNullOrEmpty(a.PcapDeviceName));
-                if (secondary != null)
-                {
-                    Task.Run(() => SecondaryCaptureWorker(gen, secondary));
-                }
+                StartCaptureForDataset(ds);
             }
         }
 
-        private void SecondaryCaptureWorker(int gen, AdapterInfo nic)
+        private void InspectFrameForDualNic(NicDataset ds, byte[] buf, int capLen, int wireLen)
         {
-            try
-            {
-                var err = new StringBuilder(256);
-                IntPtr handle = NativeWin.pcap_open_live(nic.PcapDeviceName, 256, 1, 150, err);
-                if (handle == IntPtr.Zero) return;
-                _secondaryPcapHandle = handle;
-                int dlt = NativeWin.pcap_datalink(handle);
-                byte[] buf = new byte[256];
-                while (_running && gen == _captureGeneration)
-                {
-                    IntPtr hdrPtr = IntPtr.Zero;
-                    IntPtr dataPtr = IntPtr.Zero;
-                    int res = NativeWin.pcap_next_ex(handle, ref hdrPtr, ref dataPtr);
-                    if (res == 1 && hdrPtr != IntPtr.Zero && dataPtr != IntPtr.Zero)
-                    {
-                        var hdr = Marshal.PtrToStructure<NativeWin.pcap_pkthdr>(hdrPtr);
-                        int capLen = (int)Math.Min(hdr.caplen, 256u);
-                        if (capLen >= 14 && dlt == 1)
-                        {
-                            Marshal.Copy(dataPtr, buf, 0, capLen);
-                            InspectFrameForDualNic(nic.Id, buf, capLen, (int)hdr.len);
-                        }
-                    }
-                }
-            }
-            catch { }
-        }
-
-        private void InspectFrameForDualNic(string adapterId, byte[] buf, int capLen, int wireLen)
-        {
-            if (capLen < 14 || string.IsNullOrEmpty(adapterId)) return;
-            NicLiveStats ns;
-            if (!NicStats.TryGetValue(adapterId, out ns)) return;
-
-            Interlocked.Increment(ref ns.TotalPkts);
-            Interlocked.Add(ref ns.TotalBytes, wireLen);
-            Interlocked.Increment(ref ns.WinPkts);
-            Interlocked.Add(ref ns.WinBytes, wireLen);
+            if (capLen < 14 || ds == null) return;
+            Interlocked.Increment(ref ds.WinPkts);
+            Interlocked.Add(ref ds.WinBytes, wireLen);
 
             string srcMac = FormatMac(buf, 6);
             bool isBcast = (buf[0] & 0x01) != 0;
@@ -1001,13 +1147,13 @@ namespace LanGuardian
             {
                 if (!string.IsNullOrEmpty(srcIp) && srcIp != "0.0.0.0" && IsPrivateOrLocalIp(srcIp))
                 {
-                    if (ns.SeenMacToIp.Count < 512) ns.SeenMacToIp[srcMac] = srcIp;
+                    if (ds.SeenMacToIp.Count < 512) ds.SeenMacToIp[srcMac] = srcIp;
                     string sub24 = srcIp.Substring(0, srcIp.LastIndexOf('.')) + ".0/24";
-                    ns.ObservedSubnets.AddOrUpdate(sub24, 1, (k, v) => v + 1);
+                    ds.ObservedSubnets.AddOrUpdate(sub24, 1, (k, v) => v + 1);
                 }
-                else if (ns.SeenMacToIp.Count < 512 && !ns.SeenMacToIp.ContainsKey(srcMac))
+                else if (ds.SeenMacToIp.Count < 512 && !ds.SeenMacToIp.ContainsKey(srcMac))
                 {
-                    ns.SeenMacToIp[srcMac] = "";
+                    ds.SeenMacToIp[srcMac] = "";
                 }
             }
 
@@ -1018,7 +1164,7 @@ namespace LanGuardian
                 Tuple<string, long> prev;
                 if (_crossBcastWindow.TryGetValue(bcastSig, out prev))
                 {
-                    if (!string.Equals(prev.Item1, adapterId, StringComparison.OrdinalIgnoreCase))
+                    if (!string.Equals(prev.Item1, ds.Id, StringComparison.OrdinalIgnoreCase))
                     {
                         long dt = (now - prev.Item2) & 0x7FFFFFFF;
                         if (dt < 200)
@@ -1028,27 +1174,28 @@ namespace LanGuardian
                     }
                 }
                 if (_crossBcastWindow.Count > 2048) _crossBcastWindow.Clear();
-                _crossBcastWindow[bcastSig] = Tuple.Create(adapterId, now);
+                _crossBcastWindow[bcastSig] = Tuple.Create(ds.Id, now);
             }
         }
 
-        private void CaptureWorker(int gen)
+        private void CaptureWorker(NicDataset ds, int gen)
         {
+            if (ds == null || ds.Adapter == null) return;
             // 1. Try Npcap Layer-2 Promiscuous Mode first if available
-            if (NpcapAvailable && !string.IsNullOrEmpty(ActiveAdapter.PcapDeviceName))
+            if (NpcapAvailable && !string.IsNullOrEmpty(ds.Adapter.PcapDeviceName))
             {
                 try
                 {
                     var err = new StringBuilder(256);
-                    IntPtr handle = NativeWin.pcap_open_live(ActiveAdapter.PcapDeviceName, 65536, 1, 100, err);
+                    IntPtr handle = NativeWin.pcap_open_live(ds.Adapter.PcapDeviceName, 65536, 1, 100, err);
                     if (handle != IntPtr.Zero)
                     {
-                        _activePcapHandle = handle;
+                        ds.PcapHandle = handle;
                         int dlt = NativeWin.pcap_datalink(handle);
-                        CaptureEngineName = "Npcap 二层混杂抓包引擎 (L2 Ethernet + 镜像流量支持)";
+                        ds.CaptureEngineName = "Npcap 二层混杂抓包引擎 (独立数据集 · 镜像流量支持)";
                         byte[] buf = new byte[65536];
 
-                        while (_running && gen == _captureGeneration)
+                        while (_running && gen == ds.CaptureGen)
                         {
                             IntPtr hdrPtr = IntPtr.Zero;
                             IntPtr dataPtr = IntPtr.Zero;
@@ -1062,7 +1209,7 @@ namespace LanGuardian
                                     Marshal.Copy(dataPtr, buf, 0, capLen);
                                     if (dlt == 1) // DLT_EN10MB (Ethernet)
                                     {
-                                        ProcessEthernetFrame(buf, capLen, (int)hdr.len);
+                                        ProcessEthernetFrame(ds, buf, capLen, (int)hdr.len);
                                     }
                                 }
                             }
@@ -1074,45 +1221,49 @@ namespace LanGuardian
             }
 
             // 2. Fallback to Windows Native Raw Socket Promiscuous Mode (SIO_RCVALL)
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && !string.IsNullOrEmpty(ActiveAdapter.Ip))
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && !string.IsNullOrEmpty(ds.Adapter.Ip))
             {
                 try
                 {
                     var sock = new Socket(AddressFamily.InterNetwork, SocketType.Raw, ProtocolType.IP);
-                    sock.Bind(new IPEndPoint(IPAddress.Parse(ActiveAdapter.Ip), 0));
+                    sock.Bind(new IPEndPoint(IPAddress.Parse(ds.Adapter.Ip), 0));
                     sock.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.HeaderIncluded, true);
                     byte[] inValue = new byte[] { 1, 0, 0, 0 }; // RCVALL_ON
                     byte[] outValue = new byte[4];
                     sock.IOControl(IOControlCode.ReceiveAll, inValue, outValue);
-                    _activeRawSocket = sock;
-                    CaptureEngineName = "Windows 原生 RawSocket 混杂抓包引擎 (SIO_RCVALL + ARP表监控)";
+                    ds.RawSocket = sock;
+                    ds.CaptureEngineName = "Windows 原生 RawSocket 混杂抓包引擎 (SIO_RCVALL + ARP表监控)";
 
                     byte[] buf = new byte[65536];
-                    while (_running && gen == _captureGeneration)
+                    while (_running && gen == ds.CaptureGen)
                     {
                         int n = sock.Receive(buf);
                         if (n >= 20)
                         {
-                            ProcessIpv4Packet(buf, 0, n, n, "", "", false);
+                            Interlocked.Increment(ref ds.WinPkts);
+                            Interlocked.Add(ref ds.WinBytes, n);
+                            ProcessIpv4Packet(ds, buf, 0, n, n, "", "", false);
                         }
                     }
                     return;
                 }
                 catch (Exception ex)
                 {
-                    CaptureEngineName = "主动探测 + 系统ARP/流量表模式 (提示: 以管理员身份运行或安装Npcap可启用底层抓包: " + ex.Message + ")";
+                    ds.CaptureEngineName = "主动探测 + 系统ARP/流量表模式 (提示: 以管理员身份运行或安装Npcap可启用底层抓包: " + ex.Message + ")";
                 }
             }
             else
             {
-                CaptureEngineName = "主动局域网探测 + 系统ARP表监控模式 (未检测到管理员RawSocket或Npcap)";
+                ds.CaptureEngineName = IsSinglePhysicalNic && string.IsNullOrEmpty(ds.Adapter.Ip)
+                    ? "⚠️ 单网卡无 IP（仅本机可查看，请恢复 IPv4 地址）"
+                    : "主动局域网探测 + 系统ARP表监控模式 (未检测到管理员RawSocket或Npcap)";
             }
         }
 
-        private void ProcessEthernetFrame(byte[] buf, int capLen, int wireLen)
+        private void ProcessEthernetFrame(NicDataset ds, byte[] buf, int capLen, int wireLen)
         {
-            if (capLen < 14) return;
-            InspectFrameForDualNic(ActiveAdapter.Id, buf, capLen, wireLen);
+            if (capLen < 14 || ds == null) return;
+            InspectFrameForDualNic(ds, buf, capLen, wireLen);
             string dstMac = FormatMac(buf, 0);
             string srcMac = FormatMac(buf, 6);
             bool isBcast = (buf[0] & 0x01) != 0; // Broadcast or Multicast bit
@@ -1130,28 +1281,28 @@ namespace LanGuardian
 
             if (etherType == 0x0806) // ARP
             {
-                ProcessArpPacket(buf, offset, capLen - offset, srcMac, dstMac, wireLen);
+                ProcessArpPacket(ds, buf, offset, capLen - offset, srcMac, dstMac, wireLen);
             }
             else if (etherType == 0x0800) // IPv4
             {
-                ProcessIpv4Packet(buf, offset, capLen - offset, wireLen, srcMac, dstMac, isBcast);
+                ProcessIpv4Packet(ds, buf, offset, capLen - offset, wireLen, srcMac, dstMac, isBcast);
             }
         }
 
-        private void ProcessArpPacket(byte[] buf, int offset, int len, string ethSrcMac, string ethDstMac, int wireLen)
+        private void ProcessArpPacket(NicDataset ds, byte[] buf, int offset, int len, string ethSrcMac, string ethDstMac, int wireLen)
         {
-            if (len < 28) return;
+            if (len < 28 || ds == null) return;
             ushort op = (ushort)((buf[offset + 6] << 8) | buf[offset + 7]);
             string senderMac = FormatMac(buf, offset + 8);
             string senderIp = string.Format("{0}.{1}.{2}.{3}", buf[offset + 14], buf[offset + 15], buf[offset + 16], buf[offset + 17]);
             string targetIp = string.Format("{0}.{1}.{2}.{3}", buf[offset + 24], buf[offset + 25], buf[offset + 26], buf[offset + 27]);
 
-            Interlocked.Increment(ref TotalCapturedPackets);
-            Interlocked.Add(ref TotalCapturedBytes, wireLen);
+            Interlocked.Increment(ref ds.TotalCapturedPackets);
+            Interlocked.Add(ref ds.TotalCapturedBytes, wireLen);
 
             if (senderIp != "0.0.0.0")
             {
-                var host = GetOrAddHost(senderIp, senderMac);
+                var host = GetOrAddHost(ds, senderIp, senderMac);
                 Interlocked.Increment(ref host.TotalTxPkts);
                 Interlocked.Add(ref host.TotalTxBytes, wireLen);
                 Interlocked.Increment(ref host.WinTxPkts);
@@ -1172,9 +1323,9 @@ namespace LanGuardian
             }
         }
 
-        private void ProcessIpv4Packet(byte[] buf, int offset, int len, int wireLen, string srcMac, string dstMac, bool isL2Bcast)
+        private void ProcessIpv4Packet(NicDataset ds, byte[] buf, int offset, int len, int wireLen, string srcMac, string dstMac, bool isL2Bcast)
         {
-            if (len < 20) return;
+            if (len < 20 || ds == null) return;
             byte verIhl = buf[offset];
             if ((verIhl >> 4) != 4) return;
             int ihl = (verIhl & 0x0F) * 4;
@@ -1191,7 +1342,7 @@ namespace LanGuardian
                 uint t4 = payloadLen0 >= 4 ? (((uint)buf[payloadOffset0] << 24) | ((uint)buf[payloadOffset0 + 1] << 16) | ((uint)buf[payloadOffset0 + 2] << 8) | buf[payloadOffset0 + 3]) : 0;
                 uint t8 = payloadLen0 >= 8 ? (((uint)buf[payloadOffset0 + 4] << 24) | ((uint)buf[payloadOffset0 + 5] << 16) | ((uint)buf[payloadOffset0 + 6] << 8) | buf[payloadOffset0 + 7]) : 0;
                 ulong sig = ((ulong)sIpU << 32) ^ dIpU ^ ((ulong)proto << 48) ^ ((ulong)ipId << 16) ^ ((ulong)wireLen << 4) ^ ((ulong)t4 << 20) ^ t8;
-                if (IsMirrorDuplicatePacket(sig)) return;
+                if (ds.IsMirrorDuplicatePacket(sig)) return;
             }
 
             string srcIp = string.Format("{0}.{1}.{2}.{3}", buf[offset + 12], buf[offset + 13], buf[offset + 14], buf[offset + 15]);
@@ -1199,19 +1350,19 @@ namespace LanGuardian
 
             bool isIpBcast = isL2Bcast || buf[offset + 19] == 255 || (buf[offset + 16] >= 224 && buf[offset + 16] <= 239);
 
-            Interlocked.Increment(ref TotalCapturedPackets);
-            Interlocked.Add(ref TotalCapturedBytes, wireLen);
+            Interlocked.Increment(ref ds.TotalCapturedPackets);
+            Interlocked.Add(ref ds.TotalCapturedBytes, wireLen);
 
             HostStats srcHost = null;
             HostStats dstHost = null;
 
-            bool srcInLan = IsInCurrentSubnet(srcIp);
-            bool dstInLan = IsInCurrentSubnet(dstIp);
+            bool srcInLan = ds.IsInSubnet(srcIp);
+            bool dstInLan = ds.IsInSubnet(dstIp);
 
-            // Only add a host to LAN table if it is in the active subnet, OR if it is sending L2/IP broadcast on this physical LAN (and not belonging to another virtual NIC on this machine)
-            if (srcIp != "0.0.0.0" && (srcInLan || (isIpBcast && IsPrivateOrLocalIp(srcIp) && !IsInOtherLocalAdapterSubnet(srcIp))))
+            // Only add a host to this NIC's LAN table if it is in this NIC's subnet, OR sending L2/IP broadcast on this physical LAN (and not belonging to another virtual/physical NIC on this machine)
+            if (srcIp != "0.0.0.0" && (srcInLan || (isIpBcast && IsPrivateOrLocalIp(srcIp) && !IsInOtherLocalAdapterSubnet(ds, srcIp))))
             {
-                srcHost = GetOrAddHost(srcIp, srcMac);
+                srcHost = GetOrAddHost(ds, srcIp, srcMac);
                 Interlocked.Increment(ref srcHost.TotalTxPkts);
                 Interlocked.Add(ref srcHost.TotalTxBytes, wireLen);
                 Interlocked.Increment(ref srcHost.WinTxPkts);
@@ -1225,7 +1376,7 @@ namespace LanGuardian
 
             if (dstInLan && !isIpBcast)
             {
-                dstHost = GetOrAddHost(dstIp, dstMac, false);
+                dstHost = GetOrAddHost(ds, dstIp, dstMac, false);
                 Interlocked.Increment(ref dstHost.TotalRxPkts);
                 Interlocked.Add(ref dstHost.TotalRxBytes, wireLen);
                 Interlocked.Increment(ref dstHost.WinRxPkts);
@@ -1248,29 +1399,29 @@ namespace LanGuardian
             {
                 if (srcInLan && dstInLan && srcIp != dstIp)
                 {
-                    RecordLink(srcIp, dstIp, proto == 6 ? "TCP内网互访" : (proto == 17 ? "UDP内网互访" : "ICMP"), wireLen);
+                    RecordLink(ds, srcIp, dstIp, proto == 6 ? "TCP内网互访" : (proto == 17 ? "UDP内网互访" : "ICMP"), wireLen);
                 }
-                else if (srcInLan && !dstInLan && !string.IsNullOrEmpty(ActiveAdapter.Gateway))
+                else if (srcInLan && !dstInLan && !string.IsNullOrEmpty(ds.Adapter.Gateway))
                 {
-                    RecordLink(srcIp, ActiveAdapter.Gateway, "外网通信", wireLen);
+                    RecordLink(ds, srcIp, ds.Adapter.Gateway, "外网通信", wireLen);
                 }
-                else if (!srcInLan && dstInLan && !string.IsNullOrEmpty(ActiveAdapter.Gateway))
+                else if (!srcInLan && dstInLan && !string.IsNullOrEmpty(ds.Adapter.Gateway))
                 {
-                    RecordLink(ActiveAdapter.Gateway, dstIp, "外网下行", wireLen);
+                    RecordLink(ds, ds.Adapter.Gateway, dstIp, "外网下行", wireLen);
                 }
             }
 
             if (proto == 6 && payloadLen >= 20) // TCP
             {
-                ProcessTcp(buf, payloadOffset, payloadLen, srcIp, dstIp, srcHost, dstHost);
+                ProcessTcp(ds, buf, payloadOffset, payloadLen, srcIp, dstIp, srcHost, dstHost);
             }
             else if (proto == 17 && payloadLen >= 8) // UDP
             {
-                ProcessUdp(buf, payloadOffset, payloadLen, srcIp, dstIp, srcMac, srcHost, dstHost);
+                ProcessUdp(ds, buf, payloadOffset, payloadLen, srcIp, dstIp, srcMac, srcHost, dstHost);
             }
         }
 
-        private void ProcessTcp(byte[] buf, int offset, int len, string srcIp, string dstIp, HostStats srcHost, HostStats dstHost)
+        private void ProcessTcp(NicDataset ds, byte[] buf, int offset, int len, string srcIp, string dstIp, HostStats srcHost, HostStats dstHost)
         {
             ushort srcPort = (ushort)((buf[offset] << 8) | buf[offset + 1]);
             ushort dstPort = (ushort)((buf[offset + 2] << 8) | buf[offset + 3]);
@@ -1288,7 +1439,7 @@ namespace LanGuardian
 
             if (srcHost != null)
             {
-                bool dstIsLan = IsInCurrentSubnet(dstIp);
+                bool dstIsLan = ds.IsInSubnet(dstIp);
                 bool involvesProbeWeb = (srcPort == 8088 || dstPort == 8088);
                 bool countForLanLink = dstIsLan && !involvesProbeWeb;
 
@@ -1298,7 +1449,7 @@ namespace LanGuardian
                 {
                     Interlocked.Increment(ref srcHost.SynPkts);
                     Interlocked.Increment(ref srcHost.WinSynPkts);
-                    if (IsInCurrentSubnet(dstIp) && dstIp != ActiveAdapter.Gateway)
+                    if (dstIsLan && dstIp != ds.Adapter.Gateway)
                     {
                         srcHost.RecentSynTargets[dstIp + ":" + dstPort] = DateTime.Now;
                     }
@@ -1359,7 +1510,7 @@ namespace LanGuardian
             }
         }
 
-        private void ProcessUdp(byte[] buf, int offset, int len, string srcIp, string dstIp, string srcMac, HostStats srcHost, HostStats dstHost)
+        private void ProcessUdp(NicDataset ds, byte[] buf, int offset, int len, string srcIp, string dstIp, string srcMac, HostStats srcHost, HostStats dstHost)
         {
             ushort srcPort = (ushort)((buf[offset] << 8) | buf[offset + 1]);
             ushort dstPort = (ushort)((buf[offset + 2] << 8) | buf[offset + 3]);
@@ -1369,7 +1520,7 @@ namespace LanGuardian
             // 1. DHCP Server response check (port 67 -> 68) & DHCP Client request hostname/OS fingerprinting (port 68 -> 67)
             if ((srcPort == 67 || dstPort == 67) && udpDataLen >= 240)
             {
-                ProcessDhcpPacket(buf, udpDataOffset, udpDataLen, srcIp, srcMac, srcHost);
+                ProcessDhcpPacket(ds, buf, udpDataOffset, udpDataLen, srcIp, srcMac, srcHost);
             }
 
             // 2. DNS / mDNS / LLMNR query extraction (port 53, 5353, 5355)
@@ -1438,7 +1589,7 @@ namespace LanGuardian
             catch { }
         }
 
-        private void ProcessDhcpPacket(byte[] buf, int offset, int len, string srcIp, string srcMac, HostStats srcHost)
+        private void ProcessDhcpPacket(NicDataset ds, byte[] buf, int offset, int len, string srcIp, string srcMac, HostStats srcHost)
         {
             if (len < 240) return;
             byte op = buf[offset]; // 1 = BOOTREQUEST (Client), 2 = BOOTREPLY (Server Offer/ACK)
@@ -1482,13 +1633,13 @@ namespace LanGuardian
                 {
                     if (IsValidUnicastMac(chaddrMac)) MacToObservedHostname[chaddrMac] = dhcpHost;
                     HostStats target = srcHost;
-                    if (target == null && !string.IsNullOrEmpty(reqIp) && IsInCurrentSubnet(reqIp))
+                    if (target == null && !string.IsNullOrEmpty(reqIp) && ds.IsInSubnet(reqIp))
                     {
-                        target = GetOrAddHost(reqIp, chaddrMac);
+                        target = GetOrAddHost(ds, reqIp, chaddrMac);
                     }
                     if (target == null && IsValidUnicastMac(chaddrMac))
                     {
-                        target = Hosts.Values.FirstOrDefault(x => string.Equals(x.Mac, chaddrMac, StringComparison.OrdinalIgnoreCase));
+                        target = ds.Hosts.Values.FirstOrDefault(x => string.Equals(x.Mac, chaddrMac, StringComparison.OrdinalIgnoreCase));
                     }
                     if (target != null)
                     {
@@ -1508,11 +1659,12 @@ namespace LanGuardian
             }
 
             // Check if this DHCP reply came from a non-gateway device!
-            if (!string.IsNullOrEmpty(ActiveAdapter.Gateway) &&
-                !string.Equals(srcIp, ActiveAdapter.Gateway, StringComparison.OrdinalIgnoreCase) &&
+            if (!string.IsNullOrEmpty(ds.Adapter.Gateway) &&
+                !string.Equals(srcIp, ds.Adapter.Gateway, StringComparison.OrdinalIgnoreCase) &&
                 srcIp != "0.0.0.0")
             {
                 RaiseAlert(
+                    ds,
                     "ROGUE_DHCP_" + srcIp,
                     "ROGUE_DHCP",
                     "critical",
@@ -1520,7 +1672,7 @@ namespace LanGuardian
                     srcIp,
                     srcMac,
                     OuiDb.Lookup(srcMac),
-                    string.Format("非网关设备 {0} ({1}) 正在向局域网广播发送 DHCP Offer/ACK 响应，试图向终端分配 IP 地址 {2}（主网关应为 {3}）。", srcIp, srcMac, offeredIp, ActiveAdapter.Gateway),
+                    string.Format("非网关设备 {0} ({1}) 正在向局域网广播发送 DHCP Offer/ACK 响应，试图向终端分配 IP 地址 {2}（主网关应为 {3}）。", srcIp, srcMac, offeredIp, ds.Adapter.Gateway),
                     "内网有人将家用无线路由器的 LAN 口直接插进了局域网交换机，且未关闭其自带的 DHCP 服务。这会导致内网电脑拿到错误的网关和 DNS，出现间歇性断网或网速极慢。",
                     "1. 顺着该设备的 MAC 地址 (" + srcMac + ") 排查私接的小路由器；2. 拔掉插在它 LAN 口上的进线，改为插 WAN 口或将其设为 AP 模式（关闭 DHCP）。",
                     "进入维盟后台：【防御配置】->【防御二级路由】或【MAC地址过滤】临时封禁 " + srcMac + "；同时可在【网络配置】->【DHCP服务】中开启 DHCP 检测。",
@@ -1537,189 +1689,189 @@ namespace LanGuardian
                 if (IsPaused) continue;
                 try
                 {
-                    double sumBps = 0;
-                    double sumPps = 0;
-                    double sumBcastPps = 0;
-
-                    foreach (var kv in Hosts)
-                    {
-                        var h = kv.Value;
-                        long txB = Interlocked.Exchange(ref h.WinTxBytes, 0);
-                        long rxB = Interlocked.Exchange(ref h.WinRxBytes, 0);
-                        long txP = Interlocked.Exchange(ref h.WinTxPkts, 0);
-                        long rxP = Interlocked.Exchange(ref h.WinRxPkts, 0);
-                        long bcP = Interlocked.Exchange(ref h.WinBcastPkts, 0);
-                        long arpP = Interlocked.Exchange(ref h.WinArpReqPkts, 0);
-                        long synP = Interlocked.Exchange(ref h.WinSynPkts, 0);
-                        long rstP = Interlocked.Exchange(ref h.WinRstPkts, 0);
-
-                        h.TxBps = txB;
-                        h.RxBps = rxB;
-                        double totBps = txB + rxB;
-                        h.EwmaTotalBps = h.EwmaTotalBps <= 0 ? totBps : (h.EwmaTotalBps * 0.85 + totBps * 0.15);
-                        h.Pps = txP + rxP;
-                        h.BcastPps = bcP;
-                        h.ArpPps = arpP;
-                        h.SynRate = synP;
-
-                        if (h.LanTcpTotalPkts >= 50)
-                        {
-                            h.RetransRatePct = Math.Round((double)h.LanTcpRetransPkts * 100.0 / h.LanTcpTotalPkts, 2);
-                        }
-                        else
-                        {
-                            h.RetransRatePct = 0;
-                        }
-
-                        sumBps += totBps;
-                        sumPps += h.Pps;
-                        sumBcastPps += bcP;
-
-                        EvaluateHostAnomalies(h);
-                    }
-
-                    // Capture total goes at least to sumBps/2 (avoid double count for local-to-local)
-                    CurrentTotalKBps = Math.Round(sumBps / 1024.0, 1);
-                    CurrentTotalPps = sumPps;
-                    CurrentBcastPps = sumBcastPps;
-
-                    // Update per-NIC live stats & evaluate dual-NIC cross-wire leakage
-                    foreach (var ns in NicStats.Values)
-                    {
-                        long wp = Interlocked.Exchange(ref ns.WinPkts, 0);
-                        long wb = Interlocked.Exchange(ref ns.WinBytes, 0);
-                        ns.Pps = wp;
-                        ns.KBps = Math.Round(wb / 1024.0, 1);
-                    }
-                    EvaluateCrossWireLeak();
-
-                    // Real-time aging: auto-expire stale alerts (>180s without recurrence) and gone rogue/offline hosts
                     var nowDt = DateTime.Now;
-                    foreach (var alKv in Alerts.ToArray())
-                    {
-                        if ((nowDt - alKv.Value.LastTime).TotalSeconds > 180)
-                        {
-                            AnomalyAlert removedAl;
-                            if (Alerts.TryRemove(alKv.Key, out removedAl))
-                            {
-                                WriteLog("RECOVER", string.Format("告警已自动消退(超过3分钟未复发): [{0}] {1} | 节点: {2} | 历史累计: {3} 次",
-                                    removedAl.Code, removedAl.Title, removedAl.TargetIp, removedAl.Count));
-                            }
-                        }
-                    }
-                    foreach (var hKv in Hosts.ToArray())
-                    {
-                        var hh = hKv.Value;
-                        double idleSec = (nowDt - hh.LastSeen).TotalSeconds;
-                        // Foreign/cross-subnet rogue nodes vanish from live topology after 180s of silence; normal LAN hosts after 300s (5 min)
-                        if (!hh.IsLocalSubnet && idleSec > 180)
-                        {
-                            RecordGhostSnapshot(hh);
-                            HostStats removedH;
-                            if (Hosts.TryRemove(hKv.Key, out removedH))
-                            {
-                                WriteLog("RECOVER", string.Format("跨网段异常节点已静默超时移除(超过3分钟无新报文): {0} [{1} {2}]",
-                                    removedH.Ip, removedH.Mac, removedH.Vendor));
-                            }
-                        }
-                        else if (hh.IsLocalSubnet && !hh.IsGateway && !LocalHostIps.Contains(hh.Ip) && idleSec > 300)
-                        {
-                            RecordGhostSnapshot(hh);
-                            HostStats removedH;
-                            Hosts.TryRemove(hKv.Key, out removedH);
-                        }
-                    }
+                    var linkCutoff = nowDt.AddSeconds(-45);
 
-                    // Sample 24h online host trend every 60 seconds (and keep 24h ghost cache fresh)
-                    _trendTick++;
-                    if (_trendTick >= 60)
+                    foreach (var ds in Datasets.Values)
                     {
-                        _trendTick = 0;
-                        int cntPc = 0, cntMob = 0, cntNet = 0, cntCam = 0, cntRogue = 0;
-                        foreach (var hh in Hosts.Values)
+                        double sumBps = 0;
+                        double sumPps = 0;
+                        double sumBcastPps = 0;
+
+                        foreach (var kv in ds.Hosts)
                         {
-                            RecordGhostSnapshot(hh);
-                            string r = InferRole(hh);
-                            if (r == "rogue") cntRogue++;
-                            else if (r == "mobile") cntMob++;
-                            else if (r == "camera") cntCam++;
-                            else if (r == "gateway" || r == "netdev" || r == "nas") cntNet++;
-                            else cntPc++;
+                            var h = kv.Value;
+                            long txB = Interlocked.Exchange(ref h.WinTxBytes, 0);
+                            long rxB = Interlocked.Exchange(ref h.WinRxBytes, 0);
+                            long txP = Interlocked.Exchange(ref h.WinTxPkts, 0);
+                            long rxP = Interlocked.Exchange(ref h.WinRxPkts, 0);
+                            long bcP = Interlocked.Exchange(ref h.WinBcastPkts, 0);
+                            long arpP = Interlocked.Exchange(ref h.WinArpReqPkts, 0);
+                            long synP = Interlocked.Exchange(ref h.WinSynPkts, 0);
+                            long rstP = Interlocked.Exchange(ref h.WinRstPkts, 0);
+
+                            h.TxBps = txB;
+                            h.RxBps = rxB;
+                            double totBps = txB + rxB;
+                            h.EwmaTotalBps = h.EwmaTotalBps <= 0 ? totBps : (h.EwmaTotalBps * 0.85 + totBps * 0.15);
+                            h.Pps = txP + rxP;
+                            h.BcastPps = bcP;
+                            h.ArpPps = arpP;
+                            h.SynRate = synP;
+
+                            if (h.LanTcpTotalPkts >= 50)
+                            {
+                                h.RetransRatePct = Math.Round((double)h.LanTcpRetransPkts * 100.0 / h.LanTcpTotalPkts, 2);
+                            }
+                            else
+                            {
+                                h.RetransRatePct = 0;
+                            }
+
+                            sumBps += totBps;
+                            sumPps += h.Pps;
+                            sumBcastPps += bcP;
+
+                            EvaluateHostAnomalies(ds, h);
                         }
-                        HostTrendHistory.Enqueue(new HostTrendPoint
+
+                        ds.CurrentTotalKBps = Math.Round(sumBps / 1024.0, 1);
+                        ds.CurrentTotalPps = sumPps;
+                        ds.CurrentBcastPps = sumBcastPps;
+
+                        long wp = Interlocked.Exchange(ref ds.WinPkts, 0);
+                        long wb = Interlocked.Exchange(ref ds.WinBytes, 0);
+                        ds.LivePps = wp;
+                        ds.LiveKBps = Math.Round(wb / 1024.0, 1);
+
+                        // Real-time aging per NIC dataset: auto-expire stale alerts (>180s) and offline hosts
+                        foreach (var alKv in ds.Alerts.ToArray())
                         {
-                            Time = nowDt.ToString("HH:mm"),
-                            Total = Hosts.Count,
-                            Pc = cntPc,
-                            Mobile = cntMob,
-                            NetDev = cntNet,
-                            Camera = cntCam,
-                            Rogue = cntRogue
+                            if ((nowDt - alKv.Value.LastTime).TotalSeconds > 180)
+                            {
+                                AnomalyAlert removedAl;
+                                if (ds.Alerts.TryRemove(alKv.Key, out removedAl))
+                                {
+                                    WriteLog("RECOVER", string.Format("[{0}] 告警已自动消退(超过3分钟未复发): [{1}] {2} | 节点: {3} | 历史累计: {4} 次",
+                                        ds.Adapter.Name, removedAl.Code, removedAl.Title, removedAl.TargetIp, removedAl.Count));
+                                }
+                            }
+                        }
+                        foreach (var hKv in ds.Hosts.ToArray())
+                        {
+                            var hh = hKv.Value;
+                            double idleSec = (nowDt - hh.LastSeen).TotalSeconds;
+                            if (!hh.IsLocalSubnet && idleSec > 180)
+                            {
+                                RecordGhostSnapshot(ds, hh);
+                                HostStats removedH;
+                                if (ds.Hosts.TryRemove(hKv.Key, out removedH))
+                                {
+                                    WriteLog("RECOVER", string.Format("[{0}] 跨网段异常节点已静默超时移除(超过3分钟无新报文): {1} [{2} {3}]",
+                                        ds.Adapter.Name, removedH.Ip, removedH.Mac, removedH.Vendor));
+                                }
+                            }
+                            else if (hh.IsLocalSubnet && !hh.IsGateway && !LocalHostIps.Contains(hh.Ip) && idleSec > 300)
+                            {
+                                RecordGhostSnapshot(ds, hh);
+                                HostStats removedH;
+                                ds.Hosts.TryRemove(hKv.Key, out removedH);
+                            }
+                        }
+
+                        // Sample 24h online host trend every 60 seconds (independent per NIC)
+                        ds.TrendTick++;
+                        if (ds.TrendTick >= 60)
+                        {
+                            ds.TrendTick = 0;
+                            int cntPc = 0, cntMob = 0, cntNet = 0, cntCam = 0, cntRogue = 0;
+                            foreach (var hh in ds.Hosts.Values)
+                            {
+                                RecordGhostSnapshot(ds, hh);
+                                string r = InferRole(hh);
+                                if (r == "rogue") cntRogue++;
+                                else if (r == "mobile") cntMob++;
+                                else if (r == "camera") cntCam++;
+                                else if (r == "gateway" || r == "netdev" || r == "nas") cntNet++;
+                                else cntPc++;
+                            }
+                            ds.HostTrendHistory.Enqueue(new HostTrendPoint
+                            {
+                                Time = nowDt.ToString("HH:mm"),
+                                Total = ds.Hosts.Count,
+                                Pc = cntPc,
+                                Mobile = cntMob,
+                                NetDev = cntNet,
+                                Camera = cntCam,
+                                Rogue = cntRogue
+                            });
+                            while (ds.HostTrendHistory.Count > 1440)
+                            {
+                                HostTrendPoint _tp;
+                                ds.HostTrendHistory.TryDequeue(out _tp);
+                            }
+                            foreach (var gk in ds.Recent24hHosts.ToArray())
+                            {
+                                if ((nowDt - gk.Value.LastSeen).TotalHours > 24.0)
+                                {
+                                    GhostHostRecord _gr;
+                                    ds.Recent24hHosts.TryRemove(gk.Key, out _gr);
+                                }
+                            }
+                        }
+
+                        // Periodic 5-minute health snapshot per NIC in daily log
+                        ds.SummaryTick++;
+                        if (ds.SummaryTick >= 300)
+                        {
+                            ds.SummaryTick = 0;
+                            int critN = ds.Alerts.Values.Count(a => a.Severity == "critical");
+                            int warnN = ds.Alerts.Values.Count(a => a.Severity == "warning");
+                            int sc = Math.Max(20, 100 - critN * 22 - warnN * 8);
+                            WriteLog("SUMMARY", string.Format("[{0} | {1}] 5分钟巡检 | 健康分: {2} | 活跃节点: {3} | 速率: {4:F1} KB/s ({5:F0} pps) | 网关: {6:F1}ms | 告警: {7}",
+                                ds.Adapter.Name, ds.ActiveCidr, sc, ds.Hosts.Count, ds.CurrentTotalKBps, ds.CurrentTotalPps, ds.GatewayLatencyMs, ds.Alerts.Count));
+                        }
+
+                        // Update active flow link rates and prune stale links (>45s)
+                        foreach (var lk in ds.ActiveLinks.ToArray())
+                        {
+                            long lwb = Interlocked.Exchange(ref lk.Value.WinBytes, 0);
+                            lk.Value.KBps = Math.Round(lwb / 1024.0, 1);
+                            if (lk.Value.LastSeen < linkCutoff)
+                            {
+                                FlowLink _;
+                                ds.ActiveLinks.TryRemove(lk.Key, out _);
+                            }
+                        }
+
+                        ds.History.Enqueue(new TrafficPoint
+                        {
+                            Time = nowDt.ToString("HH:mm:ss"),
+                            TotalKBps = ds.CurrentTotalKBps,
+                            TotalPps = ds.CurrentTotalPps,
+                            BcastPps = ds.CurrentBcastPps
                         });
-                        while (HostTrendHistory.Count > 1440)
+                        while (ds.History.Count > 60)
                         {
-                            HostTrendPoint _tp;
-                            HostTrendHistory.TryDequeue(out _tp);
-                        }
-                        // Prune 24h ghost records older than 24 hours
-                        foreach (var gk in Recent24hHosts.ToArray())
-                        {
-                            if ((nowDt - gk.Value.LastSeen).TotalHours > 24.0)
-                            {
-                                GhostHostRecord _gr;
-                                Recent24hHosts.TryRemove(gk.Key, out _gr);
-                            }
+                            TrafficPoint _;
+                            ds.History.TryDequeue(out _);
                         }
                     }
 
-                    // Periodic 5-minute health snapshot in daily log
-                    _summaryTick++;
-                    if (_summaryTick >= 300)
-                    {
-                        _summaryTick = 0;
-                        int critN = Alerts.Values.Count(a => a.Severity == "critical");
-                        int warnN = Alerts.Values.Count(a => a.Severity == "warning");
-                        int sc = Math.Max(20, 100 - critN * 22 - warnN * 8);
-                        WriteLog("SUMMARY", string.Format("5分钟巡检快照 | 健康分: {0} | 活跃节点: {1} | 实时速率: {2:F1} KB/s ({3:F0} pps) | 网关延迟: {4:F1}ms | 外网延迟: {5:F1}ms | 活跃告警: {6}",
-                            sc, Hosts.Count, CurrentTotalKBps, CurrentTotalPps, GatewayLatencyMs, WanLatencyMs, Alerts.Count));
-                    }
-
-                    // Update active flow link rates and prune stale links (>45s)
-                    var linkCutoff = DateTime.Now.AddSeconds(-45);
-                    foreach (var lk in ActiveLinks.ToArray())
-                    {
-                        long wb = Interlocked.Exchange(ref lk.Value.WinBytes, 0);
-                        lk.Value.KBps = Math.Round(wb / 1024.0, 1);
-                        if (lk.Value.LastSeen < linkCutoff)
-                        {
-                            FlowLink _;
-                            ActiveLinks.TryRemove(lk.Key, out _);
-                        }
-                    }
-
-                    History.Enqueue(new TrafficPoint
-                    {
-                        Time = DateTime.Now.ToString("HH:mm:ss"),
-                        TotalKBps = CurrentTotalKBps,
-                        TotalPps = CurrentTotalPps,
-                        BcastPps = CurrentBcastPps
-                    });
-                    while (History.Count > 60)
-                    {
-                        TrafficPoint _;
-                        History.TryDequeue(out _);
-                    }
+                    // Cross-dataset analysis: evaluate dual-NIC cross-wire leakage across independent datasets
+                    EvaluateCrossWireLeak();
                 }
                 catch { }
             }
         }
 
-        private void EvaluateHostAnomalies(HostStats h)
+        private void EvaluateHostAnomalies(NicDataset ds, HostStats h)
         {
             // 1. Cross-Subnet / Foreign IP node on local LAN
             if (!h.IsLocalSubnet && IsPrivateOrLocalIp(h.Ip) && !h.Ip.StartsWith("169.254."))
             {
                 RaiseAlert(
+                    ds,
                     "CROSS_SUBNET_" + h.Ip,
                     "CROSS_SUBNET",
                     "critical",
@@ -1727,7 +1879,7 @@ namespace LanGuardian
                     h.Ip,
                     h.Mac,
                     h.Vendor,
-                    string.Format("当前局域网网段为 {0}，但在二层网络中检测到异网段节点 IP: {1}，MAC: {2} ({3})。", ActiveCidr, h.Ip, h.Mac, h.Vendor),
+                    string.Format("当前局域网网段为 {0}，但在二层网络中检测到异网段节点 IP: {1}，MAC: {2} ({3})。", ds.ActiveCidr, h.Ip, h.Mac, h.Vendor),
                     "通常是因为内网下级串联了未改为 AP 模式的小路由器（如默认 192.168.0.1 / 192.168.1.1），或某台设备手动配置了错误的静态 IP。这极易引发私接 DHCP 冲突或二层广播干扰。",
                     "1. 根据 MAC 地址 (" + h.Mac + ") 和厂商 (" + h.Vendor + ") 定位该设备；2. 若为下级家用路由器，关闭其 DHCP 并改为无线 AP 模式；若不用则可在主路由封禁其 MAC。",
                     "在维盟路由器：【防御配置】->【ARP管理】->【ARP列表】核对该 MAC，并在【MAC地址过滤】中添加 " + h.Mac + " 进行阻断。",
@@ -1740,6 +1892,7 @@ namespace LanGuardian
             {
                 string macList = string.Join(", ", h.SeenMacs.Keys);
                 RaiseAlert(
+                    ds,
                     "ARP_CONFLICT_" + h.Ip,
                     "ARP_CONFLICT",
                     "critical",
@@ -1748,7 +1901,7 @@ namespace LanGuardian
                     h.Mac,
                     h.Vendor,
                     string.Format("IP 地址 {0} 在局域网中同时对应了多个不同的 MAC 地址: {1}。", h.Ip, macList),
-                    "两台机器配置了相同的静态 IP，或内网存在私接 DHCP / ARP 欺骗攻击程序。如果冲突的 IP 是网关 (" + ActiveAdapter.Gateway + ")，会导致全网间歇性断网！",
+                    "两台机器配置了相同的静态 IP，或内网存在私接 DHCP / ARP 欺骗攻击程序。如果冲突的 IP 是网关 (" + ds.Adapter.Gateway + ")，会导致全网间歇性断网！",
                     "1. 检查上述 MAC 对应的终端，将静态 IP 改为自动获取 (DHCP)；2. 在主路由器上开启 IP-MAC 绑定与免费 ARP 广播防护。",
                     "进入维盟后台：【防御配置】->【ARP管理】->【ARP绑定】将正常设备的 IP 与 MAC 设为静态绑定，并在【ARP防御】开启自动发送免费 ARP。",
                     "进入 TP-LINK 后台：【安全管理】->【ARP防护】->【IP-MAC绑定】勾选正常设备一键导入绑定，并开启【ARP防护】。"
@@ -1759,6 +1912,7 @@ namespace LanGuardian
             if (!LocalHostIps.Contains(h.Ip) && (h.BcastPps >= 120 || h.ArpPps >= 60))
             {
                 RaiseAlert(
+                    ds,
                     "BCAST_STORM_" + h.Ip,
                     "BROADCAST_STORM",
                     "critical",
@@ -1780,6 +1934,7 @@ namespace LanGuardian
             {
                 string acts = string.Join(", ", h.RecentActivities);
                 RaiseAlert(
+                    ds,
                     "TRAFFIC_BURST_" + h.Ip,
                     "TRAFFIC_BURST",
                     "warning",
@@ -1799,6 +1954,7 @@ namespace LanGuardian
             if (h.SynRate >= 45)
             {
                 RaiseAlert(
+                    ds,
                     "CONN_FLOOD_" + h.Ip,
                     "CONN_FLOOD",
                     "warning",
@@ -1817,7 +1973,6 @@ namespace LanGuardian
             // 6. Internal LAN Port Scan
             if (h.RecentSynTargets.Count >= 20)
             {
-                // Prune targets older than 30s
                 var cutoff = DateTime.Now.AddSeconds(-30);
                 foreach (var tk in h.RecentSynTargets.Keys.ToList())
                 {
@@ -1831,6 +1986,7 @@ namespace LanGuardian
                 if (h.RecentSynTargets.Count >= 20)
                 {
                     RaiseAlert(
+                        ds,
                         "PORT_SCAN_" + h.Ip,
                         "PORT_SCAN",
                         "critical",
@@ -1851,6 +2007,7 @@ namespace LanGuardian
             if (h.LanTcpTotalPkts >= 150 && h.LanTcpRetransPkts >= 10 && h.RetransRatePct >= 4.5)
             {
                 RaiseAlert(
+                    ds,
                     "HIGH_RETRANS_" + h.Ip,
                     "HIGH_RETRANSMIT",
                     "warning",
@@ -1868,7 +2025,7 @@ namespace LanGuardian
             else if (h.RetransRatePct < 2.5)
             {
                 AnomalyAlert removed;
-                Alerts.TryRemove("HIGH_RETRANS_" + h.Ip, out removed);
+                ds.Alerts.TryRemove("HIGH_RETRANS_" + h.Ip, out removed);
             }
 
             // 8. High TCP Zero Window Rate (Application receive buffer full / disk or CPU bottleneck on endpoint)
@@ -1876,6 +2033,7 @@ namespace LanGuardian
             if (h.TcpTotalPkts >= 500 && h.TcpZeroWinPkts >= 80 && zeroWinPct >= 3.0)
             {
                 RaiseAlert(
+                    ds,
                     "ZERO_WIN_" + h.Ip,
                     "TCP_ZERO_WINDOW",
                     "warning",
@@ -1892,6 +2050,62 @@ namespace LanGuardian
             }
         }
 
+        private void PollPerNicLinkAndIpChanges()
+        {
+            try
+            {
+                var prevMap = new Dictionary<string, Tuple<bool, string>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in Datasets)
+                {
+                    prevMap[kv.Key] = Tuple.Create(kv.Value.LastIsUp, kv.Value.LastIpSig);
+                }
+
+                RefreshAdapters();
+
+                foreach (var ds in Datasets.Values)
+                {
+                    bool curUp = ds.Adapter.IsUp;
+                    string curSig = (ds.Adapter.Ip ?? "") + "|" + (ds.Adapter.Cidr ?? "");
+                    Tuple<bool, string> prev;
+                    if (!prevMap.TryGetValue(ds.Id, out prev))
+                    {
+                        // Brand-new physical NIC just appeared
+                        ds.LastIsUp = curUp;
+                        ds.LastIpSig = curSig;
+                        if (curUp && !IsPaused) StartCaptureForDataset(ds);
+                        continue;
+                    }
+
+                    bool prevUp = prev.Item1;
+                    string prevSig = prev.Item2;
+                    ds.LastIsUp = curUp;
+                    ds.LastIpSig = curSig;
+
+                    if (!prevUp && curUp)
+                    {
+                        ResetDataset(ds, "检测到网线重新接入，从零开始识别", true);
+                    }
+                    else if (prevUp && !curUp)
+                    {
+                        WriteLog("INFO", string.Format("网卡 [{0}] 网线已断开，暂停该网卡抓包", ds.Adapter.Name));
+                        StopCaptureForDataset(ds);
+                        ds.CaptureEngineName = "🔌 网线未连接 (插入网线后将自动重置并开始识别)";
+                    }
+                    else if (curUp && !string.Equals(prevSig, curSig, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Ignore minor IP-less auto-calibration updates where both old and new IP are empty
+                        string prevIp = prevSig.Split('|')[0];
+                        string curIp = ds.Adapter.Ip ?? "";
+                        if (!string.Equals(prevIp, curIp, StringComparison.OrdinalIgnoreCase) || (!string.IsNullOrEmpty(curIp) && !string.Equals(prevSig, curSig, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            ResetDataset(ds, string.Format("检测到网卡 IP/网段变更 ({0} -> {1})", prevSig, curSig), true);
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
         private void HealthAndDiscoveryLoop()
         {
             int cycle = 0;
@@ -1904,69 +2118,55 @@ namespace LanGuardian
                 }
                 try
                 {
-                    // 0. Detect physical network move / IP change automatically (every 15s) or initial adapter discovery
-                    if (Adapters.Count == 0 || string.IsNullOrEmpty(ActiveCidr) || string.IsNullOrEmpty(ActiveAdapter.Id))
+                    // 0. Initial discovery or per-NIC link/IP change detection (every 10s)
+                    if (Adapters.Count == 0 || Datasets.Count == 0)
                     {
                         RefreshAdapters();
                         if (Adapters.Count > 0)
                         {
                             SelectBestAdapter(_preferredAdapterHint);
-                            if (!string.IsNullOrEmpty(ActiveAdapter.Id))
-                            {
-                                RestartPacketCapture();
-                            }
-                        }
-                    }
-                    else if (cycle > 0 && cycle % 3 == 0)
-                    {
-                        // Check if primary physical NIC IP/CIDR changed (machine moved to a new network without rebooting)
-                        string curSig = GetPrimaryPhysicalIpSignature();
-                        if (!string.IsNullOrEmpty(_lastPrimaryIpSig) && !string.IsNullOrEmpty(curSig) && !string.Equals(_lastPrimaryIpSig, curSig, StringComparison.OrdinalIgnoreCase))
-                        {
-                            WriteLog("INFO", string.Format("检测到物理网卡网段变更 ({0} -> {1})，自动重置旧网段缓存并重新识别", _lastPrimaryIpSig, curSig));
-                            _lastPrimaryIpSig = curSig;
-                            _manualCidrOverride = false;
-                            ResetAllStats();
                             RestartPacketCapture();
                         }
-                        else if (string.IsNullOrEmpty(_lastPrimaryIpSig) && !string.IsNullOrEmpty(curSig))
-                        {
-                            _lastPrimaryIpSig = curSig;
-                        }
+                    }
+                    else if (cycle > 0 && cycle % 2 == 0)
+                    {
+                        PollPerNicLinkAndIpChanges();
+                    }
 
-                        // Auto-calibrate IP-less L2 NIC's ActiveCidr to its own dominant observed subnet when connected to a separate physical network
-                        NicLiveStats activeNs;
-                        if (!_manualCidrOverride && string.IsNullOrEmpty(ActiveAdapter.Ip) &&
-                            NicStats.TryGetValue(ActiveAdapter.Id, out activeNs) && activeNs.ObservedSubnets.Count > 0)
+                    // 1. Per-NIC independent auto-calibration, gateway/WAN health, ARP enrichment & subnet sweep
+                    foreach (var ds in Datasets.Values)
+                    {
+                        if (!ds.Adapter.IsUp) continue;
+
+                        // Auto-calibrate IP-less L2 NIC's ActiveCidr to its own dominant observed subnet
+                        if (!ds.ManualCidrOverride && string.IsNullOrEmpty(ds.Adapter.Ip) && ds.ObservedSubnets.Count > 0)
                         {
-                            var topSub = activeNs.ObservedSubnets.OrderByDescending(kv => kv.Value).FirstOrDefault();
-                            if (!string.IsNullOrEmpty(topSub.Key) && topSub.Value >= 8 &&
-                                !string.Equals(topSub.Key, ActiveCidr, StringComparison.OrdinalIgnoreCase))
+                            var topSub = ds.ObservedSubnets.OrderByDescending(kv => kv.Value).FirstOrDefault();
+                            if (!string.IsNullOrEmpty(topSub.Key) && topSub.Value >= 6 &&
+                                !string.Equals(topSub.Key, ds.ActiveCidr, StringComparison.OrdinalIgnoreCase))
                             {
-                                WriteLog("INFO", string.Format("纯二层网卡 [{0}] 观测到独立物理网段 {1} (原继承 {2})，已自动校准监控网段",
-                                    ActiveAdapter.Name, topSub.Key, ActiveCidr));
-                                ActiveCidr = topSub.Key;
-                                ActiveAdapter.Cidr = ActiveCidr;
-                                ParseCidr(ActiveCidr, out SubnetNetUint, out SubnetMaskUint);
-                                if (SubnetNetUint != 0 && (string.IsNullOrEmpty(ActiveAdapter.Gateway) || !IsInCurrentSubnet(ActiveAdapter.Gateway)))
+                                WriteLog("INFO", string.Format("纯二层网卡 [{0}] 观测到独立物理网段 {1} (原 {2})，已自动校准监控网段",
+                                    ds.Adapter.Name, topSub.Key, ds.ActiveCidr));
+                                ds.ApplyCidr(topSub.Key, false);
+                                ds.Adapter.Cidr = ds.ActiveCidr;
+                                if (ds.SubnetNetUint != 0 && (string.IsNullOrEmpty(ds.Adapter.Gateway) || !ds.IsInSubnet(ds.Adapter.Gateway)))
                                 {
-                                    ActiveAdapter.Gateway = UintToIp(SubnetNetUint + 1);
+                                    ds.Adapter.Gateway = UintToIp(ds.SubnetNetUint + 1);
                                 }
-                                // Re-evaluate IsLocalSubnet on existing hosts, purge hosts belonging to other local NICs' subnets, & clear stale alerts
-                                foreach (var hh in Hosts.Values.ToList())
+                                foreach (var hh in ds.Hosts.Values.ToList())
                                 {
-                                    if (IsInOtherLocalAdapterSubnet(hh.Ip))
+                                    if (IsInOtherLocalAdapterSubnet(ds, hh.Ip))
                                     {
                                         HostStats _rmH;
-                                        Hosts.TryRemove(hh.Ip, out _rmH);
+                                        ds.Hosts.TryRemove(hh.Ip, out _rmH);
                                         GhostHostRecord _rmG;
-                                        Recent24hHosts.TryRemove(hh.Ip, out _rmG);
+                                        ds.Recent24hHosts.TryRemove(hh.Ip, out _rmG);
                                         AnomalyAlert _rmA;
-                                        Alerts.TryRemove("CROSS_SUBNET_" + hh.Ip, out _rmA);
+                                        ds.Alerts.TryRemove("CROSS_SUBNET_" + hh.Ip, out _rmA);
                                         continue;
                                     }
-                                    hh.IsLocalSubnet = IsInCurrentSubnet(hh.Ip);
-                                    if (!string.IsNullOrEmpty(ActiveAdapter.Gateway) && string.Equals(hh.Ip, ActiveAdapter.Gateway, StringComparison.OrdinalIgnoreCase))
+                                    hh.IsLocalSubnet = ds.IsInSubnet(hh.Ip);
+                                    if (!string.IsNullOrEmpty(ds.Adapter.Gateway) && string.Equals(hh.Ip, ds.Adapter.Gateway, StringComparison.OrdinalIgnoreCase))
                                     {
                                         hh.IsGateway = true;
                                         if (string.IsNullOrEmpty(hh.Hostname)) hh.Hostname = "默认网关 / 路由器";
@@ -1974,100 +2174,116 @@ namespace LanGuardian
                                     if (hh.IsLocalSubnet)
                                     {
                                         AnomalyAlert _rm;
-                                        Alerts.TryRemove("CROSS_SUBNET_" + hh.Ip, out _rm);
+                                        ds.Alerts.TryRemove("CROSS_SUBNET_" + hh.Ip, out _rm);
                                     }
                                 }
                             }
                         }
+
+                        bool hasL3Route = !string.IsNullOrEmpty(ds.Adapter.Ip) ||
+                            Adapters.Any(a => !string.IsNullOrEmpty(a.Ip) && string.Equals(a.Cidr, ds.ActiveCidr, StringComparison.OrdinalIgnoreCase));
+
+                        // Only run active ICMP probes on the currently viewed dataset (or datasets with L3 gateway) to avoid redundant pings
+                        bool isActiveView = string.Equals(ds.Id, ActiveAdapterId, StringComparison.OrdinalIgnoreCase);
+                        if (isActiveView || hasL3Route)
+                        {
+                            if (!string.IsNullOrEmpty(ds.Adapter.Gateway) && hasL3Route)
+                            {
+                                ds.GatewayLatencyMs = PingHost(ds.Adapter.Gateway, 1000, out ds.GatewayLossPct);
+                            }
+                            else
+                            {
+                                ds.GatewayLatencyMs = 0;
+                                ds.GatewayLossPct = 0;
+                                AnomalyAlert _rmGw;
+                                ds.Alerts.TryRemove("GW_DEGRADED", out _rmGw);
+                            }
+
+                            if (hasL3Route)
+                            {
+                                string dnsTarget = !string.IsNullOrEmpty(ds.Adapter.Dns) ? ds.Adapter.Dns : "223.5.5.5";
+                                double dnsLoss;
+                                ds.DnsLatencyMs = PingHost(dnsTarget, 1200, out dnsLoss);
+
+                                double wanLoss;
+                                ds.WanLatencyMs = PingHost("223.5.5.5", 1500, out wanLoss);
+                                ds.WanLossPct = wanLoss;
+
+                                if (cycle % 3 == 0) ProbeUpstreamHop(ds);
+                                if (!string.IsNullOrEmpty(ds.UpstreamGatewayIp))
+                                {
+                                    double upLoss;
+                                    ds.UpstreamLatencyMs = PingHost(ds.UpstreamGatewayIp, 1000, out upLoss);
+                                }
+                            }
+                            else
+                            {
+                                ds.DnsLatencyMs = -1;
+                                ds.WanLatencyMs = -1;
+                                ds.WanLossPct = 0;
+                                AnomalyAlert _rmWan;
+                                ds.Alerts.TryRemove("WAN_DEGRADED", out _rmWan);
+                            }
+
+                            if (hasL3Route && (ds.GatewayLatencyMs > 30 || ds.GatewayLossPct >= 25))
+                            {
+                                RaiseAlert(
+                                    ds,
+                                    "GW_DEGRADED",
+                                    "GATEWAY_DEGRADED",
+                                    "critical",
+                                    string.Format("内网到主路由器延迟/丢包异常 ({0:F0}ms, 丢包 {1:F0}%)", ds.GatewayLatencyMs, ds.GatewayLossPct),
+                                    ds.Adapter.Gateway,
+                                    "",
+                                    "主路由器",
+                                    string.Format("本机到内网网关 {0} 的 Ping 延迟为 {1:F1}ms，丢包率 {2:F0}%（正常局域网应 <2ms 且 0% 丢包）。", ds.Adapter.Gateway, ds.GatewayLatencyMs, ds.GatewayLossPct),
+                                    "连到内网主路由器都已经开始高延迟或丢包，说明卡顿发生在【局域网内部】（如内网下级交换机环路、百兆级联口被占满、或路由器 CPU 100% 满载），而不是外网运营商故障。",
+                                    "1. 查看下方活跃节点列表中是否有某台机器正在突发满速下载或狂发广播包；2. 检查下级交换机指示灯是否在全口高频狂闪。",
+                                    "进入维盟后台：【系统状态】->【运行状态】查看路由器 CPU 负载，并在【主机监控】查看是谁占满了内网带宽或连接数。",
+                                    "进入 TP-LINK 后台：【运行状态】查看 CPU/内存使用率，并在【高级功能】->【IP流量统计】按发送/接收速率排序找出占网元凶。"
+                                );
+                            }
+                            else if (hasL3Route && (ds.WanLatencyMs > 180 || ds.WanLossPct >= 50))
+                            {
+                                RaiseAlert(
+                                    ds,
+                                    "WAN_DEGRADED",
+                                    "WAN_DEGRADED",
+                                    "warning",
+                                    string.Format("内网正常，但外网宽带出口延迟高/丢包 ({0:F0}ms, 丢包 {1:F0}%)", ds.WanLatencyMs, ds.WanLossPct),
+                                    "223.5.5.5",
+                                    "",
+                                    "外网出口",
+                                    string.Format("内网网关 {0} 延迟仅 {1:F1}ms（内网畅通），但访问公网 223.5.5.5 延迟达 {2:F0}ms，丢包率 {3:F0}%。", ds.Adapter.Gateway, ds.GatewayLatencyMs, ds.WanLatencyMs, ds.WanLossPct),
+                                    "内网交换机到主路由器之间非常顺畅，瓶颈出在【主路由器 WAN 口以外】（如外网宽带被跑满、上级光猫会话表过载、或运营商线路抖动）。",
+                                    "1. 检查主路由器 WAN 口总上下行带宽是否已达宽带上限；2. 重启上级光猫或开启路由器带宽控制与连接数限制。",
+                                    "进入维盟后台：【系统状态】->【流量分析】查看 WAN1 口实时带宽，并在【智能流控】开启限速保护。",
+                                    "进入 TP-LINK 后台：【运行状态】查看 WAN1 实时上下行速度，并在【行为管控】开启带宽控制与连接数限制。"
+                                );
+                            }
+                        }
+
+                        // 2. ARP enrichment & active subnet sweep ONLY for NICs with a real L3 IP
+                        if (!string.IsNullOrEmpty(ds.Adapter.Ip))
+                        {
+                            bool isL2Npcap = NpcapAvailable && !string.IsNullOrEmpty(ds.Adapter.PcapDeviceName);
+                            if (isL2Npcap)
+                            {
+                                if (cycle % 6 == 0) ReadSystemArpTable(ds, true);
+                            }
+                            else
+                            {
+                                if (cycle == 0) ReadSystemArpTable(ds, false);
+                            }
+
+                            if (cycle == 0 || (!ds.Adapter.IsMirrorCandidate && cycle % 12 == 0))
+                            {
+                                var targetDs = ds;
+                                Task.Run(() => SweepCurrentSubnet(targetDs));
+                            }
+                        }
                     }
 
-                    // 1. Check Gateway, DNS, and External WAN Latency & Loss
-                    bool hasL3RouteToActiveCidr = !string.IsNullOrEmpty(ActiveAdapter.Ip) ||
-                        Adapters.Any(a => !string.IsNullOrEmpty(a.Ip) && string.Equals(a.Cidr, ActiveCidr, StringComparison.OrdinalIgnoreCase));
-                    if (!string.IsNullOrEmpty(ActiveAdapter.Gateway) && hasL3RouteToActiveCidr)
-                    {
-                        GatewayLatencyMs = PingHost(ActiveAdapter.Gateway, 1000, out GatewayLossPct);
-                    }
-                    else
-                    {
-                        GatewayLatencyMs = 0;
-                        GatewayLossPct = 0;
-                        AnomalyAlert _rmGw;
-                        Alerts.TryRemove("GW_DEGRADED", out _rmGw);
-                    }
-                    string dnsTarget = !string.IsNullOrEmpty(ActiveAdapter.Dns) ? ActiveAdapter.Dns : "223.5.5.5";
-                    double dnsLoss;
-                    DnsLatencyMs = PingHost(dnsTarget, 1200, out dnsLoss);
-
-                    double wanLoss;
-                    WanLatencyMs = PingHost("223.5.5.5", 1500, out wanLoss);
-                    WanLossPct = wanLoss;
-
-                    // Discover Hop-2 Upstream Router / Optical Modem (Double NAT detection)
-                    if (cycle % 3 == 0)
-                    {
-                        ProbeUpstreamHop();
-                    }
-                    if (!string.IsNullOrEmpty(UpstreamGatewayIp))
-                    {
-                        double upLoss;
-                        UpstreamLatencyMs = PingHost(UpstreamGatewayIp, 1000, out upLoss);
-                    }
-
-                    // Alert if Gateway or WAN is degraded
-                    if (GatewayLatencyMs > 30 || GatewayLossPct >= 25)
-                    {
-                        RaiseAlert(
-                            "GW_DEGRADED",
-                            "GATEWAY_DEGRADED",
-                            "critical",
-                            string.Format("内网到主路由器延迟/丢包异常 ({0:F0}ms, 丢包 {1:F0}%)", GatewayLatencyMs, GatewayLossPct),
-                            ActiveAdapter.Gateway,
-                            "",
-                            "主路由器",
-                            string.Format("本机到内网网关 {0} 的 Ping 延迟为 {1:F1}ms，丢包率 {2:F0}%（正常局域网应 <2ms 且 0% 丢包）。", ActiveAdapter.Gateway, GatewayLatencyMs, GatewayLossPct),
-                            "连到内网主路由器都已经开始高延迟或丢包，说明卡顿发生在【局域网内部】（如内网下级交换机环路、百兆级联口被占满、或路由器 CPU 100% 满载），而不是外网运营商故障。",
-                            "1. 查看下方活跃节点列表中是否有某台机器正在突发满速下载或狂发广播包；2. 检查下级交换机指示灯是否在全口高频狂闪。",
-                            "进入维盟后台：【系统状态】->【运行状态】查看路由器 CPU 负载，并在【主机监控】查看是谁占满了内网带宽或连接数。",
-                            "进入 TP-LINK 后台：【运行状态】查看 CPU/内存使用率，并在【高级功能】->【IP流量统计】按发送/接收速率排序找出占网元凶。"
-                        );
-                    }
-                    else if (WanLatencyMs > 180 || WanLossPct >= 50)
-                    {
-                        RaiseAlert(
-                            "WAN_DEGRADED",
-                            "WAN_DEGRADED",
-                            "warning",
-                            string.Format("内网正常，但外网宽带出口延迟高/丢包 ({0:F0}ms, 丢包 {1:F0}%)", WanLatencyMs, WanLossPct),
-                            "223.5.5.5",
-                            "",
-                            "外网出口",
-                            string.Format("内网网关 {0} 延迟仅 {1:F1}ms（内网畅通），但访问公网 223.5.5.5 延迟达 {2:F0}ms，丢包率 {3:F0}%。", ActiveAdapter.Gateway, GatewayLatencyMs, WanLatencyMs, WanLossPct),
-                            "内网交换机到主路由器之间非常顺畅，瓶颈出在【主路由器 WAN 口以外】（如外网宽带被跑满、上级光猫 192.168.1.1 会话表过载、或运营商线路抖动）。",
-                            "1. 检查主路由器 WAN 口总上下行带宽是否已达宽带上限；2. 重启上级光猫 (192.168.1.1) 或开启路由器带宽控制与连接数限制。",
-                            "进入维盟后台：【系统状态】->【流量分析】查看 WAN1 口实时带宽，并在【智能流控】开启限速保护。",
-                            "进入 TP-LINK 后台：【运行状态】查看 WAN1 实时上下行速度，并在【行为管控】开启带宽控制与连接数限制。"
-                        );
-                    }
-
-                    // 2. Parse system ARP table (`arp -a`) without reviving offline hosts from Windows's stale ARP cache
-                    bool isL2Npcap = NpcapAvailable && !string.IsNullOrEmpty(ActiveAdapter.PcapDeviceName);
-                    if (isL2Npcap)
-                    {
-                        // In Npcap L2 mode, only enrich missing MACs on already-active hosts; real L2 traffic & active sweep determine liveness
-                        if (cycle % 6 == 0) ReadSystemArpTable(true);
-                    }
-                    else
-                    {
-                        // In non-Npcap mode, read at startup only; periodic active SendARP sweep refreshes truly online hosts
-                        if (cycle == 0) ReadSystemArpTable(false);
-                    }
-
-                    // 3. In L2 IP-less mirror mode, skip SendARP (OS would route it out the other physical NIC!)
-                    if (!string.IsNullOrEmpty(ActiveAdapter.Ip) && (cycle == 0 || (!ActiveAdapter.IsMirrorCandidate && cycle % 12 == 0)))
-                    {
-                        Task.Run(() => SweepCurrentSubnet());
-                    }
                     cycle++;
                 }
                 catch { }
@@ -2075,34 +2291,18 @@ namespace LanGuardian
             }
         }
 
-        private static string GetPrimaryPhysicalIpSignature()
+        public void ReadSystemArpTable(NicDataset ds = null, bool enrichOnly = false)
         {
+            if (ds == null) ds = ActiveDataset;
+            if (ds == null || ds.Adapter == null) return;
             try
             {
-                var parts = new List<string>();
-                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                    if (IsVirtualAdapter(ni.Name, ni.Description)) continue;
-                    var ipProps = ni.GetIPProperties();
-                    var ipv4 = ipProps.UnicastAddresses.FirstOrDefault(u => u.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(u.Address));
-                    if (ipv4 != null)
-                    {
-                        string ip = ipv4.Address.ToString();
-                        if (!ip.StartsWith("169.254.")) parts.Add(ni.Id + "=" + ip);
-                    }
-                }
-                parts.Sort(StringComparer.OrdinalIgnoreCase);
-                return string.Join(";", parts);
-            }
-            catch { return ""; }
-        }
+                string targetArpIfaceIp = !string.IsNullOrEmpty(ds.Adapter.Ip)
+                    ? ds.Adapter.Ip
+                    : (Adapters.FirstOrDefault(a => !string.IsNullOrEmpty(a.Ip) && string.Equals(a.Cidr, ds.ActiveCidr, StringComparison.OrdinalIgnoreCase))?.Ip
+                       ?? "");
+                if (string.IsNullOrEmpty(targetArpIfaceIp)) return;
 
-        public void ReadSystemArpTable(bool enrichOnly = false)
-        {
-            try
-            {
                 var psi = new ProcessStartInfo
                 {
                     FileName = "arp",
@@ -2116,21 +2316,14 @@ namespace LanGuardian
                     string output = p.StandardOutput.ReadToEnd();
                     p.WaitForExit(3000);
                     var lines = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                    // Determine physical interface IP to filter `arp -a` sections; never fall back to another NIC's different subnet
-                    string targetArpIfaceIp = !string.IsNullOrEmpty(ActiveAdapter.Ip)
-                        ? ActiveAdapter.Ip
-                        : (Adapters.FirstOrDefault(a => !string.IsNullOrEmpty(a.Ip) && string.Equals(a.Cidr, ActiveCidr, StringComparison.OrdinalIgnoreCase))?.Ip
-                           ?? "");
-                    if (string.IsNullOrEmpty(targetArpIfaceIp)) return;
                     bool inActiveInterfaceSection = false;
 
                     foreach (var line in lines)
                     {
                         string trimmed = line.Trim();
-                        // Windows arp -a groups by "接口: 10.0.0.179 --- 0x5" or "Interface: 10.0.0.179 --- 0x5"
                         if (trimmed.Contains("---") && (trimmed.Contains(":") || trimmed.StartsWith("Interface") || trimmed.StartsWith("接口")))
                         {
-                            inActiveInterfaceSection = !string.IsNullOrEmpty(targetArpIfaceIp) && trimmed.Contains(targetArpIfaceIp + " ");
+                            inActiveInterfaceSection = trimmed.Contains(targetArpIfaceIp + " ");
                             continue;
                         }
                         if (!inActiveInterfaceSection) continue;
@@ -2158,22 +2351,21 @@ namespace LanGuardian
                             if (IPAddress.TryParse(ip, out parsed) && IsValidUnicastMac(mac))
                             {
                                 uint ipU = IpToUint(ip);
-                                if (ipU == (SubnetNetUint | ~SubnetMaskUint)) continue; // skip subnet broadcast
+                                if (ipU == (ds.SubnetNetUint | ~ds.SubnetMaskUint)) continue;
                                 if (ip.EndsWith(".255") || ip == "25.255.255.254") continue;
-                                if (IsInOtherLocalAdapterSubnet(ip)) continue;
+                                if (IsInOtherLocalAdapterSubnet(ds, ip)) continue;
                                 if (enrichOnly)
                                 {
                                     HostStats existing;
-                                    if (Hosts.TryGetValue(ip, out existing) && string.IsNullOrEmpty(existing.Mac))
+                                    if (ds.Hosts.TryGetValue(ip, out existing) && string.IsNullOrEmpty(existing.Mac))
                                     {
-                                        GetOrAddHost(ip, NormalizeMac(mac), false);
+                                        GetOrAddHost(ds, ip, NormalizeMac(mac), false);
                                     }
                                 }
                                 else
                                 {
-                                    // Never bump LastSeen on already-known hosts from stale OS ARP cache
-                                    bool alreadyExists = Hosts.ContainsKey(ip);
-                                    GetOrAddHost(ip, NormalizeMac(mac), !alreadyExists);
+                                    bool alreadyExists = ds.Hosts.ContainsKey(ip);
+                                    GetOrAddHost(ds, ip, NormalizeMac(mac), !alreadyExists);
                                 }
                             }
                         }
@@ -2183,9 +2375,9 @@ namespace LanGuardian
             catch { }
         }
 
-        public bool IsInOtherLocalAdapterSubnet(string ip)
+        public bool IsInOtherLocalAdapterSubnet(NicDataset ds, string ip)
         {
-            if (IsInCurrentSubnet(ip)) return false;
+            if (ds != null && ds.IsInSubnet(ip)) return false;
             uint u = IpToUint(ip);
             if (u == 0) return false;
             foreach (var cid in IgnoredLocalSubnets)
@@ -2194,9 +2386,10 @@ namespace LanGuardian
                 ParseCidr(cid, out netU, out maskU);
                 if (netU != 0 && maskU != 0 && (u & maskU) == netU) return true;
             }
+            string selfId = ds != null ? ds.Id : ActiveAdapterId;
             foreach (var a in Adapters)
             {
-                if (a.Id == ActiveAdapter.Id || string.IsNullOrEmpty(a.Cidr)) continue;
+                if (string.Equals(a.Id, selfId, StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(a.Cidr)) continue;
                 uint netU, maskU;
                 ParseCidr(a.Cidr, out netU, out maskU);
                 if (netU != 0 && maskU != 0 && (u & maskU) == netU) return true;
@@ -2204,20 +2397,21 @@ namespace LanGuardian
             return false;
         }
 
-        public void SweepCurrentSubnet()
+        public void SweepCurrentSubnet(NicDataset ds = null)
         {
-            if (SubnetNetUint == 0 || SubnetMaskUint == 0) return;
-            uint hostCount = ~SubnetMaskUint;
-            if (hostCount > 512) hostCount = 254; // cap sweep to /24 around local IP
+            if (ds == null) ds = ActiveDataset;
+            if (ds == null || string.IsNullOrEmpty(ds.Adapter.Ip)) return;
+            if (ds.SubnetNetUint == 0 || ds.SubnetMaskUint == 0) return;
+            uint hostCount = ~ds.SubnetMaskUint;
+            if (hostCount > 512) hostCount = 254;
 
-            uint baseIp = SubnetNetUint;
-            if (~SubnetMaskUint > 255 && !string.IsNullOrEmpty(ActiveAdapter.Ip))
+            uint baseIp = ds.SubnetNetUint;
+            if (~ds.SubnetMaskUint > 255 && !string.IsNullOrEmpty(ds.Adapter.Ip))
             {
-                baseIp = IpToUint(ActiveAdapter.Ip) & 0xFFFFFF00u;
+                baseIp = IpToUint(ds.Adapter.Ip) & 0xFFFFFF00u;
                 hostCount = 254;
             }
 
-            // Gentle paced sweep (~25ms per IP) so probe never causes ARP bursts on mirror port
             for (int i = 1; i < (int)hostCount; i++)
             {
                 if (!_running || IsPaused) break;
@@ -2235,7 +2429,7 @@ namespace LanGuardian
                             string mac = FormatMac(macBuf);
                             if (IsValidUnicastMac(mac))
                             {
-                                GetOrAddHost(targetIp, mac);
+                                GetOrAddHost(ds, targetIp, mac);
                             }
                         }
                         Thread.Sleep(25);
@@ -2247,7 +2441,7 @@ namespace LanGuardian
                             var reply = ping.Send(targetIp, 350);
                             if (reply != null && reply.Status == IPStatus.Success)
                             {
-                                var h = GetOrAddHost(targetIp, "");
+                                var h = GetOrAddHost(ds, targetIp, "");
                                 h.LastPingMs = reply.RoundtripTime;
                             }
                         }
@@ -2256,8 +2450,7 @@ namespace LanGuardian
                 catch { }
             }
 
-            // Resolve hostnames for discovered hosts missing a hostname (NetBIOS UDP 137 + Reverse DNS)
-            foreach (var h in Hosts.Values)
+            foreach (var h in ds.Hosts.Values)
             {
                 if (string.IsNullOrEmpty(h.Hostname))
                 {
@@ -2280,8 +2473,9 @@ namespace LanGuardian
             }
         }
 
-        private void ProbeUpstreamHop()
+        private void ProbeUpstreamHop(NicDataset ds)
         {
+            if (ds == null) return;
             try
             {
                 using (var p = new Ping())
@@ -2292,9 +2486,9 @@ namespace LanGuardian
                     if (r != null && (r.Status == IPStatus.TtlExpired || r.Status == IPStatus.Success) && r.Address != null)
                     {
                         string hopIp = r.Address.ToString();
-                        if (!string.IsNullOrEmpty(hopIp) && hopIp != "0.0.0.0" && hopIp != ActiveAdapter.Gateway && hopIp != "223.5.5.5")
+                        if (!string.IsNullOrEmpty(hopIp) && hopIp != "0.0.0.0" && hopIp != ds.Adapter.Gateway && hopIp != "223.5.5.5")
                         {
-                            UpstreamGatewayIp = hopIp;
+                            ds.UpstreamGatewayIp = hopIp;
                         }
                     }
                 }
@@ -2345,12 +2539,13 @@ namespace LanGuardian
             return "";
         }
 
-        public void RecordLink(string srcIp, string dstIp, string label, int bytes)
+        public void RecordLink(NicDataset ds, string srcIp, string dstIp, string label, int bytes)
         {
+            if (ds == null) return;
             string a = string.CompareOrdinal(srcIp, dstIp) <= 0 ? srcIp : dstIp;
             string b = string.CompareOrdinal(srcIp, dstIp) <= 0 ? dstIp : srcIp;
             string key = a + "<->" + b;
-            var link = ActiveLinks.GetOrAdd(key, k => new FlowLink
+            var link = ds.ActiveLinks.GetOrAdd(key, k => new FlowLink
             {
                 Key = k,
                 SrcIp = a,
@@ -2366,14 +2561,14 @@ namespace LanGuardian
 
         private void EvaluateCrossWireLeak()
         {
-            var nics = NicStats.Values.ToList();
+            var nics = Datasets.Values.Where(d => d.Adapter != null && d.Adapter.IsUp).ToList();
             if (nics.Count < 2) return;
             var a = nics[0];
             var b = nics[1];
 
-            // Determine primary observed /24 subnet on each NIC
-            string subA = a.ObservedSubnets.OrderByDescending(kv => kv.Value).Select(kv => kv.Key).FirstOrDefault() ?? a.Cidr;
-            string subB = b.ObservedSubnets.OrderByDescending(kv => kv.Value).Select(kv => kv.Key).FirstOrDefault() ?? b.Cidr;
+            // Determine primary observed /24 subnet on each NIC dataset
+            string subA = a.ObservedSubnets.OrderByDescending(kv => kv.Value).Select(kv => kv.Key).FirstOrDefault() ?? a.ActiveCidr;
+            string subB = b.ObservedSubnets.OrderByDescending(kv => kv.Value).Select(kv => kv.Key).FirstOrDefault() ?? b.ActiveCidr;
             DualNicSameSegment = !string.IsNullOrEmpty(subA) && string.Equals(subA, subB, StringComparison.OrdinalIgnoreCase);
 
             var shared = new List<string>();
@@ -2389,33 +2584,40 @@ namespace LanGuardian
             }
             CrossWireSharedMacs = shared;
 
-            // Only raise critical CROSS_WIRE_LEAK if NICs belong to different physical subnets OR user explicitly enabled isolated cross-wire check
+            // Cross-dataset analysis result: raise CROSS_WIRE_LEAK on both involved NIC datasets without mixing their Hosts
             bool shouldAlert = (!DualNicSameSegment || IsolateCrossWireCheck) && (CrossWireSyncHits >= 3 || shared.Count >= 1);
             if (shouldAlert)
             {
                 string sample = string.Join(", ", shared.Take(5));
-                RaiseAlert(
-                    "CROSS_WIRE_LEAK",
-                    "CROSS_WIRE_LEAK",
-                    "critical",
-                    string.Format("检测到双物理网段串线 / 二层泄露！(同帧碰撞 {0} 次, 跨接设备 {1} 台)", CrossWireSyncHits, shared.Count),
-                    a.Name + " <-> " + b.Name,
-                    "",
-                    "双网段串线",
-                    string.Format("物理网卡 [{0}] (网段 {1}) 与 [{2}] (网段 {3}) 同时捕获到了相同的二层流量：200ms 内同步广播帧碰撞 {4} 次，双边同时现身的非本机 MAC 共 {5} 个：{6}。",
-                        a.Name, string.IsNullOrEmpty(subA) ? "未知" : subA,
-                        b.Name, string.IsNullOrEmpty(subB) ? "未知" : subB,
-                        CrossWireSyncHits, shared.Count, string.IsNullOrEmpty(sample) ? "见同步广播帧" : sample),
-                    "两个本应物理隔离的局域网之间存在二层串通，常见原因：① 有人误用网线将两套网络的交换机直接插在一起；② 某台无线 AP/路由器同时桥接了两个网段；③ 某台双网卡终端开启了 Windows 网桥。",
-                    "1. 核对上述双边同时现身的 MAC 对应设备位置；2. 逐一拔除两套核心交换机上的可疑级联线，观察同帧碰撞次数是否停止增长；3. 若当前两网卡本就是接在同一台路由器的主口+镜像口，请关闭顶部【物理隔离串线检测】开关。",
-                    "进入维盟后台：【防御配置】->【ARP列表】查对上述 MAC 所在接口并排查物理网线。",
-                    "进入 TP-LINK 后台：【终端管理】查找上述 MAC 对应终端并核实交换机级联口。"
-                );
+                foreach (var targetDs in new[] { a, b })
+                {
+                    RaiseAlert(
+                        targetDs,
+                        "CROSS_WIRE_LEAK",
+                        "CROSS_WIRE_LEAK",
+                        "critical",
+                        string.Format("检测到双物理网段串线 / 二层泄露！(同帧碰撞 {0} 次, 跨接设备 {1} 台)", CrossWireSyncHits, shared.Count),
+                        a.Adapter.Name + " <-> " + b.Adapter.Name,
+                        "",
+                        "双网段串线",
+                        string.Format("物理网卡 [{0}] (网段 {1}) 与 [{2}] (网段 {3}) 同时捕获到了相同的二层流量：200ms 内同步广播帧碰撞 {4} 次，双边同时现身的非本机 MAC 共 {5} 个：{6}。",
+                            a.Adapter.Name, string.IsNullOrEmpty(subA) ? "未知" : subA,
+                            b.Adapter.Name, string.IsNullOrEmpty(subB) ? "未知" : subB,
+                            CrossWireSyncHits, shared.Count, string.IsNullOrEmpty(sample) ? "见同步广播帧" : sample),
+                        "两个本应物理隔离的局域网之间存在二层串通，常见原因：① 有人误用网线将两套网络的交换机直接插在一起；② 某台无线 AP/路由器同时桥接了两个网段；③ 某台双网卡终端开启了 Windows 网桥。",
+                        "1. 核对上述双边同时现身的 MAC 对应设备位置；2. 逐一拔除两套核心交换机上的可疑级联线，观察同帧碰撞次数是否停止增长；3. 若当前两网卡本就是接在同一台路由器的主口+镜像口，请关闭顶部【物理隔离串线检测】开关。",
+                        "进入维盟后台：【防御配置】->【ARP列表】查对上述 MAC 所在接口并排查物理网线。",
+                        "进入 TP-LINK 后台：【终端管理】查找上述 MAC 对应终端并核实交换机级联口。"
+                    );
+                }
             }
             else
             {
-                AnomalyAlert removed;
-                Alerts.TryRemove("CROSS_WIRE_LEAK", out removed);
+                foreach (var d in Datasets.Values)
+                {
+                    AnomalyAlert removed;
+                    d.Alerts.TryRemove("CROSS_WIRE_LEAK", out removed);
+                }
             }
         }
 
@@ -2461,10 +2663,10 @@ namespace LanGuardian
             return ok > 0 ? (double)totalMs / ok : -1;
         }
 
-        public void RecordGhostSnapshot(HostStats h)
+        public void RecordGhostSnapshot(NicDataset ds, HostStats h)
         {
-            if (h == null || string.IsNullOrEmpty(h.Ip)) return;
-            Recent24hHosts[h.Ip] = new GhostHostRecord
+            if (ds == null || h == null || string.IsNullOrEmpty(h.Ip)) return;
+            ds.Recent24hHosts[h.Ip] = new GhostHostRecord
             {
                 Ip = h.Ip,
                 Mac = h.Mac,
@@ -2477,30 +2679,31 @@ namespace LanGuardian
             };
         }
 
-        public HostStats GetOrAddHost(string ip, string mac, bool touchLastSeen = true)
+        public HostStats GetOrAddHost(NicDataset ds, string ip, string mac, bool touchLastSeen = true)
         {
+            if (ds == null) ds = ActiveDataset;
             string normMac = NormalizeMac(mac);
-            var h = Hosts.GetOrAdd(ip, k => new HostStats
+            var h = ds.Hosts.GetOrAdd(ip, k => new HostStats
             {
                 Ip = k,
                 FirstSeen = DateTime.Now,
                 LastSeen = DateTime.Now,
-                IsLocalSubnet = IsInCurrentSubnet(k),
-                IsGateway = string.Equals(k, ActiveAdapter.Gateway, StringComparison.OrdinalIgnoreCase)
+                IsLocalSubnet = ds.IsInSubnet(k),
+                IsGateway = string.Equals(k, ds.Adapter.Gateway, StringComparison.OrdinalIgnoreCase)
             });
 
             if (touchLastSeen) h.LastSeen = DateTime.Now;
-            h.IsLocalSubnet = IsInCurrentSubnet(ip);
-            bool isGwHost = h.IsGateway || string.Equals(ip, ActiveAdapter.Gateway, StringComparison.OrdinalIgnoreCase);
+            h.IsLocalSubnet = ds.IsInSubnet(ip);
+            bool isGwHost = h.IsGateway || string.Equals(ip, ds.Adapter.Gateway, StringComparison.OrdinalIgnoreCase);
             if (IsValidUnicastMac(normMac))
             {
                 if (isGwHost)
                 {
-                    GatewayMac = normMac;
+                    ds.GatewayMac = normMac;
                 }
                 // In port-mirroring mode, router-forwarded L3 packets carry the gateway MAC; do not attribute them to LAN hosts
-                bool isForeignGwMac = !isGwHost && !string.IsNullOrEmpty(GatewayMac) &&
-                    string.Equals(normMac, GatewayMac, StringComparison.OrdinalIgnoreCase);
+                bool isForeignGwMac = !isGwHost && !string.IsNullOrEmpty(ds.GatewayMac) &&
+                    string.Equals(normMac, ds.GatewayMac, StringComparison.OrdinalIgnoreCase);
                 if (!isForeignGwMac)
                 {
                     h.Mac = normMac;
@@ -2523,11 +2726,12 @@ namespace LanGuardian
             return h;
         }
 
-        private void RaiseAlert(string id, string code, string severity, string title, string ip, string mac, string vendor, string evidence, string cause, string fixGen, string fixWayos, string fixTplink)
+        private void RaiseAlert(NicDataset ds, string id, string code, string severity, string title, string ip, string mac, string vendor, string evidence, string cause, string fixGen, string fixWayos, string fixTplink)
         {
-            bool isNew = !Alerts.ContainsKey(id);
+            if (ds == null) ds = ActiveDataset;
+            bool isNew = !ds.Alerts.ContainsKey(id);
             var now = DateTime.Now;
-            var alObj = Alerts.AddOrUpdate(id,
+            var alObj = ds.Alerts.AddOrUpdate(id,
                 k => new AnomalyAlert
                 {
                     Id = id,
@@ -2556,13 +2760,14 @@ namespace LanGuardian
                     return old;
                 });
 
+            string logKey = ds.Id + ":" + id;
             DateTime lastLogged;
-            if (isNew || !_lastAlertLogTime.TryGetValue(id, out lastLogged) || (now - lastLogged).TotalSeconds >= 300)
+            if (isNew || !_lastAlertLogTime.TryGetValue(logKey, out lastLogged) || (now - lastLogged).TotalSeconds >= 300)
             {
-                _lastAlertLogTime[id] = now;
+                _lastAlertLogTime[logKey] = now;
                 WriteLog(severity == "critical" ? "CRIT" : "WARN",
-                    string.Format("[{0}] {1} | 节点: {2} [{3} {4}] | 累计: {5}次 | 证据: {6}",
-                        code, title, ip, mac, vendor, alObj.Count, evidence));
+                    string.Format("[{0}][{1}] {2} | 节点: {3} [{4} {5}] | 累计: {6}次 | 证据: {7}",
+                        ds.Adapter.Name, code, title, ip, mac, vendor, alObj.Count, evidence));
             }
         }
 
@@ -3342,12 +3547,20 @@ namespace LanGuardian
                         }
                         else if (path == "/api/scan")
                         {
-                            Task.Run(() =>
+                            var curDs = _engine.ActiveDataset;
+                            if (curDs != null && string.IsNullOrEmpty(curDs.Adapter.Ip))
                             {
-                                _engine.ReadSystemArpTable();
-                                _engine.SweepCurrentSubnet();
-                            });
-                            SendJson(stream, "{\"ok\":true,\"msg\":\"已触发全网段主动扫描\"}");
+                                SendJson(stream, "{\"ok\":true,\"msg\":\"当前为纯二层无IP镜像口，已在实时监听二层流量，无需主动ARP扫盘\"}");
+                            }
+                            else
+                            {
+                                Task.Run(() =>
+                                {
+                                    _engine.ReadSystemArpTable(curDs, false);
+                                    _engine.SweepCurrentSubnet(curDs);
+                                });
+                                SendJson(stream, "{\"ok\":true,\"msg\":\"已触发当前网卡网段主动扫描\"}");
+                            }
                         }
                         else if (path == "/api/switch")
                         {
@@ -3359,7 +3572,6 @@ namespace LanGuardian
                             {
                                 MonitorEngine.SaveAdapterPreference(found.Id);
                                 _engine.SetActiveAdapter(found, cidr, !string.IsNullOrEmpty(cidr));
-                                _engine.RestartPacketCapture();
                             }
                             else if (!string.IsNullOrEmpty(cidr))
                             {
@@ -3412,8 +3624,10 @@ namespace LanGuardian
                         }
                         else if (path == "/api/reset-all")
                         {
-                            _engine.ResetAllStats();
-                            SendJson(stream, "{\"ok\":true}");
+                            var q = ParseQuery(query);
+                            bool allNics = q.ContainsKey("scope") && string.Equals(q["scope"], "all", StringComparison.OrdinalIgnoreCase);
+                            _engine.ResetAllStats(allNics);
+                            SendJson(stream, "{\"ok\":true,\"scope\":\"" + (allNics ? "all" : "current") + "\"}");
                         }
                         else if (path == "/api/send-msg")
                         {
@@ -3519,6 +3733,7 @@ namespace LanGuardian
             sb.AppendFormat("\"paused\":{0},", _engine.IsPaused ? "true" : "false");
             sb.AppendFormat("\"captureEngine\":\"{0}\",", Esc(_engine.CaptureEngineName));
             sb.AppendFormat("\"npcap\":{0},", _engine.NpcapAvailable ? "true" : "false");
+            sb.AppendFormat("\"isSinglePhysicalNic\":{0},", _engine.IsSinglePhysicalNic ? "true" : "false");
             sb.AppendFormat("\"activeCidr\":\"{0}\",", Esc(_engine.ActiveCidr));
             sb.AppendFormat("\"gatewayLatencyMs\":{0:F1},", _engine.GatewayLatencyMs);
             sb.AppendFormat("\"gatewayLossPct\":{0:F0},", _engine.GatewayLossPct);
@@ -3619,7 +3834,7 @@ namespace LanGuardian
             }
             sb.Append("],");
 
-            // Dual-NIC concurrent monitoring & cross-wire detection summary
+            // Dual-NIC concurrent monitoring & cross-wire detection summary (backed by independent NicDatasets)
             sb.Append("\"dualNic\":{");
             sb.AppendFormat("\"isolateCheck\":{0},\"sameSegment\":{1},\"syncHits\":{2},\"sharedCount\":{3},\"ignoredVirtual\":{4},\"nics\":[",
                 _engine.IsolateCrossWireCheck ? "true" : "false",
@@ -3627,16 +3842,19 @@ namespace LanGuardian
                 _engine.CrossWireSyncHits,
                 _engine.CrossWireSharedMacs.Count,
                 _engine.IgnoredLocalSubnets.Count);
-            var nicList = _engine.NicStats.Values.ToList();
-            for (int i = 0; i < nicList.Count; i++)
+            var dsList = _engine.Datasets.Values.ToList();
+            for (int i = 0; i < dsList.Count; i++)
             {
-                var ns = nicList[i];
+                var ds = dsList[i];
                 if (i > 0) sb.Append(",");
-                string topSub = ns.ObservedSubnets.OrderByDescending(kv => kv.Value).Select(kv => kv.Key).FirstOrDefault() ?? ns.Cidr;
-                sb.AppendFormat("{{\"id\":\"{0}\",\"name\":\"{1}\",\"ip\":\"{2}\",\"subnet\":\"{3}\",\"kbps\":{4:F1},\"pps\":{5:F0},\"macs\":{6},\"isMirror\":{7},\"active\":{8} }}",
-                    Esc(ns.Id), Esc(ns.Name), Esc(ns.Ip), Esc(topSub), ns.KBps, ns.Pps, ns.SeenMacToIp.Count,
-                    ns.IsMirror ? "true" : "false",
-                    string.Equals(ns.Id, _engine.ActiveAdapter.Id, StringComparison.OrdinalIgnoreCase) ? "true" : "false");
+                string topSub = !string.IsNullOrEmpty(ds.ActiveCidr)
+                    ? ds.ActiveCidr
+                    : (ds.ObservedSubnets.OrderByDescending(kv => kv.Value).Select(kv => kv.Key).FirstOrDefault() ?? ds.Adapter.Cidr);
+                sb.AppendFormat("{{\"id\":\"{0}\",\"name\":\"{1}\",\"ip\":\"{2}\",\"subnet\":\"{3}\",\"kbps\":{4:F1},\"pps\":{5:F0},\"macs\":{6},\"hosts\":{7},\"isUp\":{8},\"isMirror\":{9},\"active\":{10} }}",
+                    Esc(ds.Id), Esc(ds.Adapter.Name), Esc(ds.Adapter.Ip), Esc(topSub), ds.LiveKBps, ds.LivePps, ds.SeenMacToIp.Count, ds.Hosts.Count,
+                    ds.Adapter.IsUp ? "true" : "false",
+                    ds.Adapter.IsMirrorCandidate ? "true" : "false",
+                    string.Equals(ds.Id, _engine.ActiveAdapter.Id, StringComparison.OrdinalIgnoreCase) ? "true" : "false");
             }
             sb.Append("]},");
 
@@ -3892,32 +4110,42 @@ tr:hover { background: rgba(56,189,248,0.08); }
       <span id='nicPillText'>📡 网卡与网段</span>
       <span id='nicPillArrow'>▾</span>
     </button>
-    <button id='btnPauseToggle' class='secondary' onclick='togglePause()' style='border-color:#f59e0b;color:#fcd34d;'>⏸️ 暂停</button>
-    <button class='secondary' onclick='triggerScan()' title='主动探测当前网段在线设备'>🔎 扫描</button>
-    <button class='secondary' onclick='resetAllStats()' title='清空界面实时缓存（不影响按天日志文件）'>🔄 重置</button>
-    <button class='secondary' onclick='exportReport()' title='导出当前 JSON 诊断快照'>📥 导出</button>
+    <button id='btnPauseToggle' class='secondary' onclick='togglePause()' style='border-color:#f59e0b;color:#fcd34d;' title='全局暂停或恢复所有物理网卡抓包'>⏸️ 暂停</button>
+    <button class='secondary' onclick='triggerScan()' title='主动扫描当前选中网卡的局域网设备（纯二层无IP口无需扫盘）'>🔎 扫描</button>
+    <button class='secondary' onclick='resetAllStats()' title='仅重置当前选中网卡的实时数据集（不影响其他网卡与按天日志）'>🔄 重置</button>
+    <button class='secondary' onclick='exportReport()' title='导出当前选中网卡的 JSON 诊断快照'>📥 导出</button>
   </div>
 </div>
 
-<!-- 统一网卡与抓包设置抽屉（合并原顶部字幕、网卡下拉、双网卡栏为唯一入口） -->
+<!-- 统一网卡与抓包设置抽屉（明确区分：全局探针/双网串线 vs 当前网卡局部设置） -->
 <div id='nicDrawer' class='nic-drawer hidden'>
   <div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;'>
     <div style='display:flex;align-items:center;gap:10px;flex-wrap:wrap;'>
-      <b style='font-size:14px;color:#fff;'>⚙️ 网卡切换与抓包控制中心</b>
+      <b style='font-size:13.5px;color:#fff;'>🌐 全局探针与多网卡总览</b>
       <span id='nicDrawerStatus'></span>
       <span id='nicDrawerVirtual' style='font-size:12px;color:var(--muted);'></span>
     </div>
     <div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;'>
-      <span style='font-size:12px;color:var(--muted);'>网段 CIDR:</span>
-      <input id='cidrInput' type='text' placeholder='如 10.0.0.0/24' style='width:130px;padding:4px 8px;font-size:12.5px;'>
-      <button style='padding:4px 10px;font-size:12px;' onclick='applyCidrOnly()'>应用网段</button>
-      <button id='btnCrossWireToggle' class='secondary hidden' style='padding:4px 10px;font-size:12px;' onclick='toggleCrossWire()'>🔓 串线检测: 自动</button>
+      <button id='btnCrossWireToggle' class='secondary hidden' style='padding:4px 10px;font-size:12px;' onclick='toggleCrossWire()' title='全局跨网卡串线比对开关'>🔓 串线检测: 自动</button>
+      <button id='btnResetAllNics' class='secondary' style='padding:4px 10px;font-size:12px;border-color:rgba(248,113,113,0.45);color:#fca5a5;' onclick='resetAllNicsStats()' title='全局清空所有物理网卡的实时数据集（按天日志保留）'>🧹 全部重置</button>
       <button class='secondary' style='padding:4px 9px;font-size:12px;' onclick='toggleNicDrawer()'>收起 ▴</button>
     </div>
   </div>
+  <div id='singleNicWarn' class='hidden' style='font-size:12px;color:#fcd34d;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);border-radius:8px;padding:6px 10px;'></div>
   <div id='nicCardsBox' class='nic-cards'></div>
-  <div style='font-size:12px;color:var(--muted);'>
-    💡 点击上方任意物理网卡卡片即可立即切换抓包口（自动记住选择）；当前网关: <b id='curGw' style='color:#e8eaed;'>-</b> | 自动识别网段: <b id='curCidr' style='color:#a5a5ff;'>-</b>
+  <div style='border-top:1px solid rgba(255,255,255,0.08);padding-top:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;'>
+    <div style='font-size:12px;color:var(--muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap;'>
+      <b style='color:#e8eaed;'>🎯 当前网卡设置:</b>
+      <span id='curNicLabel' style='color:#a5a5ff;font-weight:600;'>-</span>
+      <span>| 网关: <b id='curGw' style='color:#e8eaed;'>-</b></span>
+      <span>| 识别网段: <b id='curCidr' style='color:#a5a5ff;'>-</b></span>
+    </div>
+    <div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;'>
+      <span style='font-size:12px;color:var(--muted);'>当前卡 CIDR:</span>
+      <input id='cidrInput' type='text' placeholder='如 192.168.100.0/24' style='width:140px;padding:4px 8px;font-size:12.5px;'>
+      <button style='padding:4px 10px;font-size:12px;' onclick='applyCidrOnly()' title='仅修改当前选中网卡的目标网段'>应用到当前卡</button>
+      <button class='secondary' style='padding:4px 10px;font-size:12px;' onclick='resetAllStats()' title='仅重置当前选中网卡的独立数据集'>🔄 重置当前卡</button>
+    </div>
   </div>
 </div>
 
@@ -4534,6 +4762,7 @@ async function toggleCrossWire() {
 async function quickSwitchNic(id) {
   await fetch('/api/switch?id=' + encodeURIComponent(id));
   cidrInitialized = false;
+  selectedNodeId = null;
   autoArrangeTopology();
   fetchStatus();
 }
@@ -4584,6 +4813,22 @@ function renderNicPanel(d) {
     cwBtn.style.color = dn.isolateCheck ? '#a5a5ff' : '';
   }
 
+  const curNicEl = document.getElementById('curNicLabel');
+  if (curNicEl) curNicEl.textContent = (d.activeAdapter && d.activeAdapter.name) ? d.activeAdapter.name : '-';
+
+  const singleWarn = document.getElementById('singleNicWarn');
+  if (singleWarn) {
+    if (d.isSinglePhysicalNic && d.activeAdapter && !d.activeAdapter.ip) {
+      singleWarn.classList.remove('hidden');
+      singleWarn.textContent = '⚠️ 当前机器仅有 1 张物理网卡且未配置 IPv4，只能在本机 127.0.0.1:8088 查看；请为该网卡恢复 IPv4 以便远程访问。';
+    } else if (d.isSinglePhysicalNic) {
+      singleWarn.classList.remove('hidden');
+      singleWarn.textContent = 'ℹ️ 单物理网卡保护模式：请勿禁用此网卡的 IPv4 地址（仅双网卡及以上主机支持“管理口 + 纯二层无IP镜像口”模式）。';
+    } else {
+      singleWarn.classList.add('hidden');
+    }
+  }
+
   const cardsBox = document.getElementById('nicCardsBox');
   if (cardsBox) {
     const srcList = (d.adapters || []).map(a => {
@@ -4597,7 +4842,8 @@ function renderNicPanel(d) {
         kbps: live.kbps || 0,
         pps: live.pps || 0,
         macs: live.macs || 0,
-        isUp: a.isUp,
+        hosts: live.hosts || 0,
+        isUp: live.isUp !== undefined ? live.isUp : a.isUp,
         isMirror: a.isMirror,
         active: a.id === d.activeAdapter.id
       };
@@ -4609,7 +4855,7 @@ function renderNicPanel(d) {
           <span style='font-size:11px;color:#a5a5ff;'>${n.subnet}</span>
         </div>
         <div style='font-size:11.5px;color:#9aa0a6;margin-top:4px;'>
-          速率: <b style='color:#e8eaed;'>${n.kbps} KB/s</b> (${n.pps} pps) | MAC: <b style='color:#e8eaed;'>${n.macs}</b> | ${n.ip ? n.ip : '纯二层无IP'}
+          节点: <b style='color:#6ee7b7;'>${n.hosts}</b> | 速率: <b style='color:#e8eaed;'>${n.kbps} KB/s</b> (${n.pps} pps) | MAC: <b style='color:#e8eaed;'>${n.macs}</b> | ${n.ip ? n.ip : '纯二层无IP'}
         </div>
       </div>
     `).join('');
@@ -5984,8 +6230,20 @@ async function togglePause() {
 }
 
 async function resetAllStats() {
+  const nicName = (lastStatus && lastStatus.activeAdapter && lastStatus.activeAdapter.name) ? lastStatus.activeAdapter.name : '当前网卡';
+  if (!confirm(`确定仅重置【${nicName}】的实时数据集吗？\n（其他物理网卡数据与按天日志文件均不受影响）`)) return;
   await fetch('/api/reset-all');
   cidrInitialized = false;
+  selectedNodeId = null;
+  autoArrangeTopology();
+  fetchStatus();
+}
+
+async function resetAllNicsStats() {
+  if (!confirm('确定执行【全部重置】，清空所有物理网卡的实时数据集吗？\n（按天日志文件仍会完整保留）')) return;
+  await fetch('/api/reset-all?scope=all');
+  cidrInitialized = false;
+  selectedNodeId = null;
   autoArrangeTopology();
   fetchStatus();
 }
