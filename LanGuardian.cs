@@ -475,7 +475,7 @@ namespace LanGuardian
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v2.0.4";
+        public const string AppVersion = "v2.0.5";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
@@ -1848,16 +1848,17 @@ namespace LanGuardian
                         ds.LivePps = wp;
                         ds.LiveKBps = Math.Round(wb / 1024.0, 1);
 
-                        // Real-time aging per NIC dataset: auto-expire stale alerts (>180s) and offline hosts
+                        // Real-time aging per NIC dataset: auto-expire stale alerts (60s for TRAFFIC_BURST, 180s for others) and offline hosts
                         foreach (var alKv in ds.Alerts.ToArray())
                         {
-                            if ((nowDt - alKv.Value.LastTime).TotalSeconds > 180)
+                            double expireSec = string.Equals(alKv.Value.Code, "TRAFFIC_BURST", StringComparison.OrdinalIgnoreCase) ? 60.0 : 180.0;
+                            if ((nowDt - alKv.Value.LastTime).TotalSeconds > expireSec)
                             {
                                 AnomalyAlert removedAl;
                                 if (ds.Alerts.TryRemove(alKv.Key, out removedAl))
                                 {
-                                    WriteLog("RECOVER", string.Format("[{0}] 告警已自动消退(超过3分钟未复发): [{1}] {2} | 节点: {3} | 历史累计: {4} 次",
-                                        ds.Adapter.Name, removedAl.Code, removedAl.Title, removedAl.TargetIp, removedAl.Count));
+                                    WriteLog("RECOVER", string.Format("[{0}] 告警已自动消退(超过{1}秒未复发): [{2}] {3} | 节点: {4} | 历史累计: {5} 次",
+                                        ds.Adapter.Name, (int)expireSec, removedAl.Code, removedAl.Title, removedAl.TargetIp, removedAl.Count));
                                 }
                             }
                         }
@@ -2032,23 +2033,26 @@ namespace LanGuardian
                 );
             }
 
-            // 4. Sudden Traffic Burst (Bandwidth Hog)
+            // 4. Sudden Traffic Burst (Bandwidth Hog) — differentiated threshold for infra vs endpoint, info severity
             double totalMBps = (h.TxBps + h.RxBps) / (1024.0 * 1024.0);
-            if (totalMBps >= 4.0 && (h.TxBps + h.RxBps) > Math.Max(h.EwmaTotalBps * 2.2, 4 * 1024 * 1024))
+            string burstRole = InferRole(h);
+            bool isInfraHub = h.IsGateway || burstRole == "netdev" || burstRole == "nas";
+            double burstThresholdMBps = isInfraHub ? 60.0 : 15.0;
+            if (totalMBps >= burstThresholdMBps && (h.TxBps + h.RxBps) > Math.Max(h.EwmaTotalBps * 2.5, burstThresholdMBps * 1024.0 * 1024.0))
             {
                 string acts = string.Join(", ", h.RecentActivities);
                 RaiseAlert(
                     ds,
                     "TRAFFIC_BURST_" + h.Ip,
                     "TRAFFIC_BURST",
-                    "warning",
+                    "info",
                     string.Format("突发大流量尖峰: {0} ({1:F1} MB/s)", string.IsNullOrEmpty(h.Hostname) ? h.Ip : h.Hostname, totalMBps),
                     h.Ip,
                     h.Mac,
                     h.Vendor,
                     string.Format("节点 {0} 当前突发速率达 {1:F2} MB/s (上传 {2:F0} KB/s, 下载 {3:F0} KB/s)，近期通信目标: {4}。", h.Ip, totalMBps, h.TxBps / 1024.0, h.RxBps / 1024.0, string.IsNullOrEmpty(acts) ? "未捕获域名" : acts),
-                    "单台主机进行多线程高速下载（如网盘、Steam、系统更新、视频缓存）或大文件传输。在未配置带宽控制 (QoS) 或下级串有百兆交换机/小路由时，会瞬间占满链路导致其他人卡顿。",
-                    "1. 检查该主机是否在进行大流量下载；2. 在主路由器开启智能流控 / 带宽控制，限制单机最大可用带宽不超过总宽带的 50%~70%。",
+                    "单台主机进行多线程高速下载（如网盘、Steam、系统更新、视频缓存）或大文件传输。在千兆局域网下属于轻度提示，尖峰结束后 60 秒内评分将自动平滑恢复。",
+                    "1. 检查该主机是否在进行大流量下载或 NAS 备份；2. 如影响他人上网，可在主路由器开启智能流控 / 带宽控制，限制单机最大可用带宽不超过总宽带的 50%~70%。",
                     "进入维盟后台：【智能流控】启用智能 QoS 流控，或对该 IP (" + h.Ip + ") 设置手动限速；若为迅雷等软件可在【P2P管理】中限制。",
                     "进入 TP-LINK 后台：【行为管控】->【带宽控制】启用带宽控制（如总带宽利用率达 80% 时生效），限制单 IP 最大上下行带宽。"
                 );
@@ -4298,9 +4302,28 @@ namespace LanGuardian
         private string BuildStatusJson()
         {
             var sb = new StringBuilder(16384);
-            int critCount = _engine.Alerts.Values.Count(a => a.Severity == "critical");
-            int warnCount = _engine.Alerts.Values.Count(a => a.Severity == "warning");
-            int score = Math.Max(20, 100 - critCount * 22 - warnCount * 8);
+            var nowScoreDt = DateTime.Now;
+            double penalty = 0.0;
+            foreach (var al in _engine.Alerts.Values)
+            {
+                double quietSec = Math.Max(0.0, (nowScoreDt - al.LastTime).TotalSeconds);
+                if (al.Severity == "critical")
+                {
+                    penalty += 22.0;
+                }
+                else if (al.Severity == "warning")
+                {
+                    double decay = Math.Max(0.15, 1.0 - quietSec / 180.0);
+                    penalty += 8.0 * decay;
+                }
+                else
+                {
+                    // info-level alerts (e.g. TRAFFIC_BURST): light penalty that recovers smoothly to 0 over 60s
+                    double decay = Math.Max(0.0, 1.0 - quietSec / 60.0);
+                    penalty += 3.0 * decay;
+                }
+            }
+            int score = Math.Max(20, (int)Math.Round(100.0 - penalty));
 
             sb.Append("{");
             sb.AppendFormat("\"version\":\"{0}\",", Esc(MonitorEngine.AppVersion));
@@ -4623,11 +4646,13 @@ button.secondary.active { background: rgba(108,108,245,0.22); border-color: #6c6
 .alert-list { display: flex; flex-direction: column; gap: 12px; margin-bottom: 20px; }
 .alert-item { background: var(--card); border-left: 5px solid var(--warn); border-top: 1px solid var(--border); border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; }
 .alert-item.critical { border-left-color: var(--crit); background: linear-gradient(90deg, rgba(239,68,68,0.1) 0%, var(--card) 35%); }
+.alert-item.info { border-left-color: var(--accent); background: linear-gradient(90deg, rgba(56,189,248,0.08) 0%, var(--card) 35%); }
 .alert-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 6px; }
 .alert-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
 .tag { font-size: 11px; padding: 2px 8px; border-radius: 4px; font-weight: 600; }
 .tag.critical { background: rgba(239,68,68,0.2); color: #fca5a5; }
 .tag.warning { background: rgba(245,158,11,0.2); color: #fcd34d; }
+.tag.info { background: rgba(56,189,248,0.2); color: #7dd3fc; }
 .tag.ok { background: rgba(16,185,129,0.2); color: #6ee7b7; }
 .alert-body { font-size: 13px; color: #cbd5e1; display: grid; gap: 6px; }
 .fix-box { background: rgba(15,23,42,0.75); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-top: 6px; display: grid; gap: 5px; font-size: 12.5px; }
@@ -4791,11 +4816,10 @@ tr:hover { background: rgba(56,189,248,0.08); }
     </div>
   </div>
 
-  <div class='section-title'>
-    <span>异常节点诊断与自动修正意见 (<span id='alertCount'>0</span> 项)</span>
-    <button class='secondary' style='padding:4px 10px;font-size:12px;' onclick='clearAlerts()'>清空历史告警</button>
+  <div id='tab1AlertBanner' class='hidden' onclick='switchTab(""alerts"")' style='cursor:pointer;margin-bottom:12px;padding:9px 14px;border-radius:8px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;'>
+    <span id='tab1AlertBannerText' style='color:#fcd34d;'></span>
+    <span style='color:var(--accent);font-weight:600;white-space:nowrap;'>前往「🚨 异常诊断与修正方案」查看 ↗</span>
   </div>
-  <div id='alertContainer' class='alert-list'></div>
 
   <div class='card'>
     <div class='section-title'>
@@ -5515,15 +5539,36 @@ function renderStatus(d) {
   document.getElementById('hostVal').textContent = d.hosts.length + ' 台' + (foreignCount > 0 ? (' (含 ' + foreignCount + ' 台异网段!)') : '');
   document.getElementById('hostSub').textContent = '累计分析报文: ' + d.totalPackets.toLocaleString() + ' 个';
 
-  // Alerts
-  document.getElementById('alertCount').textContent = d.alerts.length;
+  // Alerts (rendered exclusively in Tab 4; Tab 1 only shows a compact jump banner when active)
+  const alertCountEl = document.getElementById('alertCount');
+  if (alertCountEl) alertCountEl.textContent = d.alerts.length;
+  const tab1Banner = document.getElementById('tab1AlertBanner');
+  const tab1BannerText = document.getElementById('tab1AlertBannerText');
+  if (tab1Banner && tab1BannerText) {
+    if (d.alerts.length > 0) {
+      const critN = d.alerts.filter(a => a.severity === 'critical').length;
+      const warnN = d.alerts.filter(a => a.severity === 'warning').length;
+      const infoN = d.alerts.length - critN - warnN;
+      const parts = [];
+      if (critN > 0) parts.push(critN + ' 项严重');
+      if (warnN > 0) parts.push(warnN + ' 项警告');
+      if (infoN > 0) parts.push(infoN + ' 项提示');
+      tab1BannerText.textContent = '🚨 当前存在 ' + d.alerts.length + ' 项诊断记录（' + parts.join(' / ') + '）';
+      tab1Banner.style.borderColor = critN > 0 ? 'rgba(239,68,68,0.45)' : (warnN > 0 ? 'rgba(245,158,11,0.4)' : 'rgba(56,189,248,0.4)');
+      tab1Banner.style.background = critN > 0 ? 'rgba(239,68,68,0.12)' : (warnN > 0 ? 'rgba(245,158,11,0.12)' : 'rgba(56,189,248,0.1)');
+      tab1BannerText.style.color = critN > 0 ? '#fca5a5' : (warnN > 0 ? '#fcd34d' : '#7dd3fc');
+      tab1Banner.classList.remove('hidden');
+    } else {
+      tab1Banner.classList.add('hidden');
+    }
+  }
   const alertsHtml = d.alerts.length === 0
     ? `<div class='card' style='color:var(--ok);font-size:13.5px;'>✓ 当前未发现私接 DHCP、跨网段异常设备、ARP 冲突、广播风暴或异常突发流量。</div>`
     : d.alerts.map(a => `
       <div class='alert-item ${a.severity}'>
         <div class='alert-head'>
           <div class='alert-title'>
-            <span class='tag ${a.severity}'>${a.severity === 'critical' ? '严重异常' : '警告'}</span>
+            <span class='tag ${a.severity}'>${a.severity === 'critical' ? '严重异常' : (a.severity === 'warning' ? '警告' : '提示')}</span>
             <span>${a.title}</span>
           </div>
           <span style='font-size:12px;color:var(--muted)'>最近触发: ${a.lastTime} (累计 ${a.count} 次) | 节点: <a href='javascript:void(0)' onclick='focusNodeInTopo(""${a.ip}"")' style='color:var(--accent)'>${a.ip}</a> ${a.mac ? ('[' + a.mac + ' ' + a.vendor + ']') : ''}</span>
@@ -5539,8 +5584,8 @@ function renderStatus(d) {
         </div>
       </div>
     `).join('');
-  document.getElementById('alertContainer').innerHTML = alertsHtml;
-  document.getElementById('alertContainerFull').innerHTML = alertsHtml;
+  const fullBox = document.getElementById('alertContainerFull');
+  if (fullBox) fullBox.innerHTML = alertsHtml;
 
   // Hosts table (apply active user sort if selected)
   updateSortHeaders();
