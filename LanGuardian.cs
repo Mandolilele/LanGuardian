@@ -145,6 +145,31 @@ namespace LanGuardian
         public DateTime LastSeen = DateTime.Now;
     }
 
+    public class KeyDeviceRecord
+    {
+        public string Mac = "";
+        public string Ip = "";
+        public string Vendor = "";
+        public string Role = "netdev";
+        public string Hostname = "";
+        public string FirstSeen = "";
+        public string LastSeen = "";
+    }
+
+    public class NetworkProfile
+    {
+        public string Id = "";
+        public string Cidr = "";
+        public string GatewayIp = "";
+        public string GatewayMac = "";
+        public string GatewayVendor = "";
+        public string AdapterName = "";
+        public string FirstSeen = "";
+        public string LastSeen = "";
+        public int VisitCount = 1;
+        public ConcurrentDictionary<string, KeyDeviceRecord> KeyDevices = new ConcurrentDictionary<string, KeyDeviceRecord>(StringComparer.OrdinalIgnoreCase);
+    }
+
     public class DeviceNote
     {
         public string Mac = "";
@@ -339,6 +364,7 @@ namespace LanGuardian
         public uint SubnetMaskUint = 0;
         public volatile bool ManualCidrOverride = false;
         public string GatewayMac = "";
+        public string MatchedProfileId = "";
         public string CaptureEngineName = "初始化中...";
 
         public bool LastIsUp = true;
@@ -449,11 +475,14 @@ namespace LanGuardian
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v2.0.3";
+        public const string AppVersion = "v2.0.4";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
+        private readonly object _profilesLock = new object();
         public ConcurrentDictionary<string, DeviceNote> DeviceNotes = new ConcurrentDictionary<string, DeviceNote>(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, NetworkProfile> NetworkProfiles = new ConcurrentDictionary<string, NetworkProfile>(StringComparer.OrdinalIgnoreCase);
+        private volatile bool _profilesDirty = false;
         public ConcurrentDictionary<string, string> MacToObservedHostname = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, DateTime> _lastAlertLogTime = new ConcurrentDictionary<string, DateTime>();
 
@@ -662,6 +691,7 @@ namespace LanGuardian
         {
             LogDirectory = ResolveLogDirectory();
             LoadDeviceNotes();
+            LoadNetworkProfiles();
             if (string.IsNullOrEmpty(preferredIpOrAdapter))
             {
                 preferredIpOrAdapter = LoadSavedAdapterPreference();
@@ -1023,17 +1053,38 @@ namespace LanGuardian
         public void ResetDataset(NicDataset ds, string reason, bool restartCapture = true)
         {
             if (ds == null) return;
-            WriteLog("INFO", string.Format("重置网卡 [{0}] 独立数据集 ({1})（按天日志文件完整保留）", ds.Adapter.Name, reason));
+            RecordNetworkProfileSnapshot(ds, true);
+            bool preserveLearnedL2 = !restartCapture && string.IsNullOrEmpty(ds.Adapter.Ip) &&
+                !string.IsNullOrEmpty(ds.ActiveCidr) && !string.IsNullOrEmpty(ds.GatewayMac);
+            string prevCidr = ds.ActiveCidr;
+            string prevGwIp = ds.Adapter.Gateway;
+            string prevGwMac = ds.GatewayMac;
+            string prevProfileId = ds.MatchedProfileId;
+
+            WriteLog("INFO", string.Format("重置网卡 [{0}] 独立数据集 ({1})（按天日志文件与网络档案完整保留）", ds.Adapter.Name, reason));
             ds.ResetData();
             if (!string.IsNullOrEmpty(ds.Adapter.Ip))
             {
                 ds.ApplyCidr(ds.Adapter.Cidr, false);
                 SeedDatasetLocalAndGateway(ds);
+                ApplyKnownNetworkProfileIfMatched(ds, false);
+            }
+            else if (preserveLearnedL2)
+            {
+                ds.Adapter.Cidr = prevCidr;
+                ds.Adapter.Gateway = prevGwIp;
+                ds.GatewayMac = prevGwMac;
+                ds.MatchedProfileId = prevProfileId;
+                ds.ApplyCidr(prevCidr, false);
+                WriteLog("INFO", string.Format("纯二层网卡 [{0}] 手动重置已保留已知网关档案 {1} ({2})，避免网关 MAC 误报",
+                    ds.Adapter.Name, prevGwIp, prevGwMac));
             }
             else
             {
                 ds.Adapter.Gateway = "";
-                ds.ApplyCidr(ds.Adapter.Cidr, false);
+                ds.Adapter.Cidr = "";
+                ds.MatchedProfileId = "";
+                ds.ApplyCidr("", false);
             }
             if (restartCapture && !IsPaused && ds.Adapter.IsUp)
             {
@@ -1045,7 +1096,17 @@ namespace LanGuardian
         {
             if (allNics)
             {
-                WriteLog("INFO", "用户执行【全部重置】（清空所有物理网卡独立数据集，按天日志文件完整保留）");
+                WriteLog("INFO", "用户执行【全部重置】（清空所有物理网卡独立数据集，按天日志文件与网络档案完整保留）");
+                var savedL2 = new Dictionary<string, Tuple<string, string, string, string>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var ds in Datasets.Values)
+                {
+                    RecordNetworkProfileSnapshot(ds, false);
+                    if (string.IsNullOrEmpty(ds.Adapter.Ip) && !string.IsNullOrEmpty(ds.ActiveCidr) && !string.IsNullOrEmpty(ds.GatewayMac))
+                    {
+                        savedL2[ds.Id] = Tuple.Create(ds.ActiveCidr, ds.Adapter.Gateway, ds.GatewayMac, ds.MatchedProfileId);
+                    }
+                }
+                if (_profilesDirty) SaveNetworkProfilesToDisk();
                 _crossBcastWindow.Clear();
                 CrossWireSyncHits = 0;
                 CrossWireSharedMacs = new List<string>();
@@ -1053,15 +1114,27 @@ namespace LanGuardian
                 foreach (var ds in Datasets.Values)
                 {
                     ds.ResetData();
+                    Tuple<string, string, string, string> l2Memo;
                     if (!string.IsNullOrEmpty(ds.Adapter.Ip))
                     {
                         ds.ApplyCidr(ds.Adapter.Cidr, false);
                         SeedDatasetLocalAndGateway(ds);
+                        ApplyKnownNetworkProfileIfMatched(ds, false);
+                    }
+                    else if (savedL2.TryGetValue(ds.Id, out l2Memo))
+                    {
+                        ds.Adapter.Cidr = l2Memo.Item1;
+                        ds.Adapter.Gateway = l2Memo.Item2;
+                        ds.GatewayMac = l2Memo.Item3;
+                        ds.MatchedProfileId = l2Memo.Item4;
+                        ds.ApplyCidr(l2Memo.Item1, false);
                     }
                     else
                     {
                         ds.Adapter.Gateway = "";
-                        ds.ApplyCidr(ds.Adapter.Cidr, false);
+                        ds.Adapter.Cidr = "";
+                        ds.MatchedProfileId = "";
+                        ds.ApplyCidr("", false);
                     }
                 }
                 RestartPacketCapture();
@@ -2173,17 +2246,25 @@ namespace LanGuardian
                         if (!ds.ManualCidrOverride && string.IsNullOrEmpty(ds.Adapter.Ip) && ds.ObservedSubnets.Count > 0)
                         {
                             var topSub = ds.ObservedSubnets.OrderByDescending(kv => kv.Value).FirstOrDefault();
-                            if (!string.IsNullOrEmpty(topSub.Key) && topSub.Value >= 6 &&
-                                !string.Equals(topSub.Key, ds.ActiveCidr, StringComparison.OrdinalIgnoreCase))
+                            bool needCidrSwitch = !string.IsNullOrEmpty(topSub.Key) && topSub.Value >= 6 &&
+                                !string.Equals(topSub.Key, ds.ActiveCidr, StringComparison.OrdinalIgnoreCase);
+                            bool needGwRecover = !string.IsNullOrEmpty(ds.ActiveCidr) &&
+                                (string.IsNullOrEmpty(ds.Adapter.Gateway) || string.IsNullOrEmpty(ds.GatewayMac));
+
+                            if (needCidrSwitch || needGwRecover)
                             {
-                                WriteLog("INFO", string.Format("纯二层网卡 [{0}] 观测到独立物理网段 {1} (原 {2})，已自动校准监控网段",
-                                    ds.Adapter.Name, topSub.Key, ds.ActiveCidr));
-                                ds.ApplyCidr(topSub.Key, false);
-                                ds.Adapter.Cidr = ds.ActiveCidr;
+                                if (needCidrSwitch)
+                                {
+                                    WriteLog("INFO", string.Format("纯二层网卡 [{0}] 观测到独立物理网段 {1} (原 {2})，已自动校准监控网段",
+                                        ds.Adapter.Name, topSub.Key, ds.ActiveCidr));
+                                    ds.ApplyCidr(topSub.Key, false);
+                                    ds.Adapter.Cidr = ds.ActiveCidr;
+                                }
                                 if (ds.SubnetNetUint != 0 && (string.IsNullOrEmpty(ds.Adapter.Gateway) || !ds.IsInSubnet(ds.Adapter.Gateway)))
                                 {
                                     ds.Adapter.Gateway = UintToIp(ds.SubnetNetUint + 1);
                                 }
+                                ApplyKnownNetworkProfileIfMatched(ds, true);
                                 foreach (var hh in ds.Hosts.Values.ToList())
                                 {
                                     if (IsInOtherLocalAdapterSubnet(ds, hh.Ip))
@@ -2214,6 +2295,16 @@ namespace LanGuardian
                                 }
                                 if (!string.IsNullOrEmpty(ds.GatewayMac)) ScrubGatewayMacFromEndpoints(ds);
                             }
+                        }
+
+                        // Match & record known network profile + key infrastructure MACs
+                        if (string.IsNullOrEmpty(ds.MatchedProfileId))
+                        {
+                            ApplyKnownNetworkProfileIfMatched(ds, true);
+                        }
+                        if (cycle % 6 == 0)
+                        {
+                            RecordNetworkProfileSnapshot(ds, false);
                         }
 
                         bool hasL3Route = !string.IsNullOrEmpty(ds.Adapter.Ip) ||
@@ -2320,6 +2411,7 @@ namespace LanGuardian
                         }
                     }
 
+                    if (_profilesDirty) SaveNetworkProfilesToDisk();
                     cycle++;
                 }
                 catch { }
@@ -2333,10 +2425,10 @@ namespace LanGuardian
             if (ds == null || ds.Adapter == null) return;
             try
             {
+                var matchedArpNic = Adapters.FirstOrDefault(a => !string.IsNullOrEmpty(a.Ip) && string.Equals(a.Cidr, ds.ActiveCidr, StringComparison.OrdinalIgnoreCase));
                 string targetArpIfaceIp = !string.IsNullOrEmpty(ds.Adapter.Ip)
                     ? ds.Adapter.Ip
-                    : (Adapters.FirstOrDefault(a => !string.IsNullOrEmpty(a.Ip) && string.Equals(a.Cidr, ds.ActiveCidr, StringComparison.OrdinalIgnoreCase))?.Ip
-                       ?? "");
+                    : (matchedArpNic != null ? matchedArpNic.Ip : "");
                 if (string.IsNullOrEmpty(targetArpIfaceIp)) return;
 
                 var psi = new ProcessStartInfo
@@ -2775,6 +2867,17 @@ namespace LanGuardian
                         if (MacToObservedHostname.TryGetValue(normMac, out obsName) && !string.IsNullOrEmpty(obsName))
                         {
                             h.Hostname = obsName;
+                        }
+                        else if (!string.IsNullOrEmpty(ds.MatchedProfileId))
+                        {
+                            NetworkProfile mp;
+                            KeyDeviceRecord kd;
+                            if (NetworkProfiles.TryGetValue(ds.MatchedProfileId, out mp) &&
+                                mp.KeyDevices.TryGetValue(normMac, out kd) &&
+                                !string.IsNullOrEmpty(kd.Hostname))
+                            {
+                                h.Hostname = kd.Hostname;
+                            }
                         }
                     }
                     // Only record MAC for ARP conflict check if this IP is in our local subnet
@@ -3427,6 +3530,338 @@ namespace LanGuardian
             catch { }
         }
 
+        private string GetNetworkProfilesPath()
+        {
+            return Path.Combine(LogDirectory, "network_profiles.json");
+        }
+
+        private bool IsKeyInfrastructureDevice(HostStats h, string role)
+        {
+            if (h == null || !h.IsLocalSubnet || !IsValidUnicastMac(h.Mac)) return false;
+            if (IsLocallyAdministeredMac(h.Mac)) return false;
+            if (h.IsGateway) return true;
+            if (role == "gateway" || role == "netdev" || role == "nas" || role == "camera" || role == "printer") return true;
+            if (LookupNote(h.Mac, h.Ip) != null) return true;
+            return false;
+        }
+
+        private static bool IsLocallyAdministeredMac(string mac)
+        {
+            if (string.IsNullOrEmpty(mac) || mac.Length < 2) return false;
+            try
+            {
+                int b0 = Convert.ToInt32(mac.Substring(0, 2), 16);
+                return (b0 & 0x02) != 0;
+            }
+            catch { return false; }
+        }
+
+        public string BuildNetworkProfilesJson()
+        {
+            var profs = NetworkProfiles.Values
+                .OrderByDescending(p => p.LastSeen)
+                .ToList();
+            string curId = ActiveDataset != null ? (ActiveDataset.MatchedProfileId ?? "") : "";
+            var sb = new StringBuilder();
+            sb.Append("{\n");
+            sb.Append("  \"appVersion\": \"" + JsonEsc(AppVersion) + "\",\n");
+            sb.Append("  \"updatedAt\": \"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\",\n");
+            sb.Append("  \"currentProfileId\": \"" + JsonEsc(curId) + "\",\n");
+            sb.Append("  \"profiles\": [\n");
+            for (int i = 0; i < profs.Count; i++)
+            {
+                var p = profs[i];
+                sb.Append("    {");
+                sb.Append("\"id\":\"" + JsonEsc(p.Id) + "\",");
+                sb.Append("\"cidr\":\"" + JsonEsc(p.Cidr) + "\",");
+                sb.Append("\"gatewayIp\":\"" + JsonEsc(p.GatewayIp) + "\",");
+                sb.Append("\"gatewayMac\":\"" + JsonEsc(p.GatewayMac) + "\",");
+                sb.Append("\"gatewayVendor\":\"" + JsonEsc(p.GatewayVendor) + "\",");
+                sb.Append("\"adapterName\":\"" + JsonEsc(p.AdapterName) + "\",");
+                sb.Append("\"firstSeen\":\"" + JsonEsc(p.FirstSeen) + "\",");
+                sb.Append("\"lastSeen\":\"" + JsonEsc(p.LastSeen) + "\",");
+                sb.Append("\"visitCount\":\"" + p.VisitCount + "\",");
+                sb.Append("\"keyDeviceCount\":\"" + p.KeyDevices.Count + "\"");
+                sb.Append("}" + (i < profs.Count - 1 ? "," : "") + "\n");
+            }
+            sb.Append("  ],\n");
+            sb.Append("  \"devices\": [\n");
+            var allDevs = new List<Tuple<string, KeyDeviceRecord>>();
+            foreach (var p in profs)
+            {
+                foreach (var d in p.KeyDevices.Values.OrderByDescending(x => x.LastSeen).Take(256))
+                {
+                    allDevs.Add(Tuple.Create(p.Id, d));
+                }
+            }
+            for (int i = 0; i < allDevs.Count; i++)
+            {
+                string pid = allDevs[i].Item1;
+                var d = allDevs[i].Item2;
+                sb.Append("    {");
+                sb.Append("\"profileId\":\"" + JsonEsc(pid) + "\",");
+                sb.Append("\"mac\":\"" + JsonEsc(d.Mac) + "\",");
+                sb.Append("\"ip\":\"" + JsonEsc(d.Ip) + "\",");
+                sb.Append("\"vendor\":\"" + JsonEsc(d.Vendor) + "\",");
+                sb.Append("\"role\":\"" + JsonEsc(d.Role) + "\",");
+                sb.Append("\"hostname\":\"" + JsonEsc(d.Hostname) + "\",");
+                sb.Append("\"firstSeen\":\"" + JsonEsc(d.FirstSeen) + "\",");
+                sb.Append("\"lastSeen\":\"" + JsonEsc(d.LastSeen) + "\"");
+                sb.Append("}" + (i < allDevs.Count - 1 ? "," : "") + "\n");
+            }
+            sb.Append("  ]\n}");
+            return sb.ToString();
+        }
+
+        public void SaveNetworkProfilesToDisk()
+        {
+            try
+            {
+                string json = BuildNetworkProfilesJson();
+                lock (_profilesLock)
+                {
+                    File.WriteAllText(GetNetworkProfilesPath(), json, new UTF8Encoding(false));
+                }
+                _profilesDirty = false;
+            }
+            catch { }
+        }
+
+        private List<Dictionary<string, string>> ParseJsonArrayObjects(string json, string arrayKey)
+        {
+            var res = new List<Dictionary<string, string>>();
+            if (string.IsNullOrWhiteSpace(json)) return res;
+            int idx = json.IndexOf("\"" + arrayKey + "\"", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return res;
+            int arrStart = json.IndexOf('[', idx);
+            if (arrStart < 0) return res;
+            int pos = arrStart + 1;
+            int len = json.Length;
+            while (pos < len)
+            {
+                while (pos < len && (json[pos] == ' ' || json[pos] == '\r' || json[pos] == '\n' || json[pos] == '\t' || json[pos] == ',')) pos++;
+                if (pos >= len || json[pos] == ']') break;
+                if (json[pos] != '{') { pos++; continue; }
+                int objStart = pos;
+                bool inStr = false;
+                bool escNext = false;
+                int objEnd = -1;
+                for (int i = objStart + 1; i < len; i++)
+                {
+                    char c = json[i];
+                    if (escNext) { escNext = false; continue; }
+                    if (c == '\\' && inStr) { escNext = true; continue; }
+                    if (c == '"') { inStr = !inStr; continue; }
+                    if (!inStr && c == '}') { objEnd = i; break; }
+                }
+                if (objEnd < 0) break;
+                res.Add(ParseFlatJsonObject(json.Substring(objStart + 1, objEnd - objStart - 1)));
+                pos = objEnd + 1;
+            }
+            return res;
+        }
+
+        public void LoadNetworkProfiles()
+        {
+            try
+            {
+                string p = GetNetworkProfilesPath();
+                if (!File.Exists(p)) return;
+                string json;
+                lock (_profilesLock) { json = File.ReadAllText(p, Encoding.UTF8); }
+                var profObjs = ParseJsonArrayObjects(json, "profiles");
+                foreach (var kv in profObjs)
+                {
+                    string id = kv.ContainsKey("id") ? kv["id"].Trim() : "";
+                    if (string.IsNullOrEmpty(id)) continue;
+                    int vc = 1;
+                    if (kv.ContainsKey("visitCount")) int.TryParse(kv["visitCount"], out vc);
+                    if (vc < 1) vc = 1;
+                    NetworkProfiles[id] = new NetworkProfile
+                    {
+                        Id = id,
+                        Cidr = kv.ContainsKey("cidr") ? kv["cidr"].Trim() : "",
+                        GatewayIp = kv.ContainsKey("gatewayIp") ? kv["gatewayIp"].Trim() : "",
+                        GatewayMac = kv.ContainsKey("gatewayMac") ? NormalizeMac(kv["gatewayMac"].Trim()) : "",
+                        GatewayVendor = kv.ContainsKey("gatewayVendor") ? kv["gatewayVendor"].Trim() : "",
+                        AdapterName = kv.ContainsKey("adapterName") ? kv["adapterName"].Trim() : "",
+                        FirstSeen = kv.ContainsKey("firstSeen") ? kv["firstSeen"].Trim() : "",
+                        LastSeen = kv.ContainsKey("lastSeen") ? kv["lastSeen"].Trim() : "",
+                        VisitCount = vc
+                    };
+                }
+                var devObjs = ParseJsonArrayObjects(json, "devices");
+                foreach (var kv in devObjs)
+                {
+                    string pid = kv.ContainsKey("profileId") ? kv["profileId"].Trim() : "";
+                    string mac = kv.ContainsKey("mac") ? NormalizeMac(kv["mac"].Trim()) : "";
+                    NetworkProfile prof;
+                    if (string.IsNullOrEmpty(pid) || string.IsNullOrEmpty(mac) || !NetworkProfiles.TryGetValue(pid, out prof)) continue;
+                    prof.KeyDevices[mac] = new KeyDeviceRecord
+                    {
+                        Mac = mac,
+                        Ip = kv.ContainsKey("ip") ? kv["ip"].Trim() : "",
+                        Vendor = kv.ContainsKey("vendor") ? kv["vendor"].Trim() : "",
+                        Role = kv.ContainsKey("role") ? kv["role"].Trim() : "netdev",
+                        Hostname = kv.ContainsKey("hostname") ? kv["hostname"].Trim() : "",
+                        FirstSeen = kv.ContainsKey("firstSeen") ? kv["firstSeen"].Trim() : "",
+                        LastSeen = kv.ContainsKey("lastSeen") ? kv["lastSeen"].Trim() : ""
+                    };
+                }
+                if (NetworkProfiles.Count > 0)
+                {
+                    WriteLog("INFO", string.Format("已加载历史网络档案: {0} 个网络，累计 {1} 台核心设备 MAC 记录",
+                        NetworkProfiles.Count, NetworkProfiles.Values.Sum(x => x.KeyDevices.Count)));
+                }
+            }
+            catch { }
+        }
+
+        private void ApplyKnownNetworkProfileIfMatched(NicDataset ds, bool incrementVisit)
+        {
+            if (ds == null || NetworkProfiles.Count == 0) return;
+            NetworkProfile matched = null;
+            if (!string.IsNullOrEmpty(ds.GatewayMac))
+            {
+                matched = NetworkProfiles.Values
+                    .Where(p => string.Equals(p.GatewayMac, ds.GatewayMac, StringComparison.OrdinalIgnoreCase) &&
+                                (string.IsNullOrEmpty(ds.ActiveCidr) || string.Equals(p.Cidr, ds.ActiveCidr, StringComparison.OrdinalIgnoreCase)))
+                    .OrderByDescending(p => p.LastSeen)
+                    .FirstOrDefault();
+            }
+            if (matched == null && !string.IsNullOrEmpty(ds.ActiveCidr))
+            {
+                matched = NetworkProfiles.Values
+                    .Where(p => string.Equals(p.Cidr, ds.ActiveCidr, StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(p => p.LastSeen)
+                    .FirstOrDefault();
+            }
+            if (matched == null && ds.SeenMacToIp.Count > 0)
+            {
+                matched = NetworkProfiles.Values
+                    .Where(p => !string.IsNullOrEmpty(p.GatewayMac) && ds.SeenMacToIp.ContainsKey(p.GatewayMac))
+                    .OrderByDescending(p => p.LastSeen)
+                    .FirstOrDefault();
+            }
+            if (matched == null) return;
+
+            bool firstMatchInSession = !string.Equals(ds.MatchedProfileId, matched.Id, StringComparison.OrdinalIgnoreCase);
+            ds.MatchedProfileId = matched.Id;
+
+            if (string.IsNullOrEmpty(ds.ActiveCidr) && !string.IsNullOrEmpty(matched.Cidr))
+            {
+                ds.ApplyCidr(matched.Cidr, false);
+                ds.Adapter.Cidr = matched.Cidr;
+            }
+            if (string.IsNullOrEmpty(ds.Adapter.Gateway) && !string.IsNullOrEmpty(matched.GatewayIp))
+            {
+                ds.Adapter.Gateway = matched.GatewayIp;
+            }
+            if (string.IsNullOrEmpty(ds.GatewayMac) && !string.IsNullOrEmpty(matched.GatewayMac))
+            {
+                ds.GatewayMac = matched.GatewayMac;
+                ScrubGatewayMacFromEndpoints(ds);
+            }
+
+            // Enrich currently seen hosts with memorized key-device hostnames
+            foreach (var h in ds.Hosts.Values)
+            {
+                KeyDeviceRecord kd;
+                if (IsValidUnicastMac(h.Mac) && matched.KeyDevices.TryGetValue(h.Mac, out kd))
+                {
+                    if (string.IsNullOrEmpty(h.Hostname) && !string.IsNullOrEmpty(kd.Hostname))
+                    {
+                        h.Hostname = kd.Hostname;
+                    }
+                }
+            }
+
+            if (firstMatchInSession && incrementVisit)
+            {
+                matched.VisitCount++;
+                matched.LastSeen = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                if (!string.IsNullOrEmpty(ds.Adapter.Name)) matched.AdapterName = ds.Adapter.Name;
+                _profilesDirty = true;
+                WriteLog("INFO", string.Format("网卡 [{0}] 匹配历史网络档案: {1} (网关 {2} / {3}，已记忆 {4} 台核心设备，第 {5} 次接入)",
+                    ds.Adapter.Name, matched.Cidr, matched.GatewayIp, matched.GatewayMac, matched.KeyDevices.Count, matched.VisitCount));
+            }
+        }
+
+        private void RecordNetworkProfileSnapshot(NicDataset ds, bool flushImmediately)
+        {
+            if (ds == null || string.IsNullOrEmpty(ds.ActiveCidr) || !IsValidUnicastMac(ds.GatewayMac)) return;
+            string now = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            string gwIp = !string.IsNullOrEmpty(ds.Adapter.Gateway) ? ds.Adapter.Gateway : (ds.SubnetNetUint != 0 ? UintToIp(ds.SubnetNetUint + 1) : "");
+            string pid = ds.ActiveCidr + "@" + ds.GatewayMac;
+            bool isNewProfile = !NetworkProfiles.ContainsKey(pid);
+            var prof = NetworkProfiles.GetOrAdd(pid, k => new NetworkProfile
+            {
+                Id = k,
+                Cidr = ds.ActiveCidr,
+                GatewayIp = gwIp,
+                GatewayMac = ds.GatewayMac,
+                GatewayVendor = OuiDb.Lookup(ds.GatewayMac),
+                AdapterName = ds.Adapter.Name ?? "",
+                FirstSeen = now,
+                LastSeen = now,
+                VisitCount = 1
+            });
+            ds.MatchedProfileId = pid;
+            bool changed = isNewProfile;
+            if (prof.GatewayIp != gwIp && !string.IsNullOrEmpty(gwIp)) { prof.GatewayIp = gwIp; changed = true; }
+            string gwVendor = OuiDb.Lookup(ds.GatewayMac);
+            if (prof.GatewayVendor != gwVendor && !string.IsNullOrEmpty(gwVendor)) { prof.GatewayVendor = gwVendor; changed = true; }
+            if (prof.AdapterName != (ds.Adapter.Name ?? "")) { prof.AdapterName = ds.Adapter.Name ?? ""; changed = true; }
+
+            foreach (var h in ds.Hosts.Values)
+            {
+                string role = InferRole(h);
+                if (!IsKeyInfrastructureDevice(h, role)) continue;
+                KeyDeviceRecord existing;
+                if (prof.KeyDevices.TryGetValue(h.Mac, out existing))
+                {
+                    if (existing.Ip != h.Ip || existing.Role != role ||
+                        (!string.IsNullOrEmpty(h.Hostname) && existing.Hostname != h.Hostname))
+                    {
+                        existing.Ip = h.Ip;
+                        existing.Role = role;
+                        existing.Vendor = h.Vendor;
+                        if (!string.IsNullOrEmpty(h.Hostname)) existing.Hostname = h.Hostname;
+                        existing.LastSeen = now;
+                        changed = true;
+                    }
+                    else
+                    {
+                        existing.LastSeen = now;
+                    }
+                }
+                else
+                {
+                    prof.KeyDevices[h.Mac] = new KeyDeviceRecord
+                    {
+                        Mac = h.Mac,
+                        Ip = h.Ip,
+                        Vendor = h.Vendor,
+                        Role = role,
+                        Hostname = h.Hostname ?? "",
+                        FirstSeen = now,
+                        LastSeen = now
+                    };
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                prof.LastSeen = now;
+                _profilesDirty = true;
+            }
+            if (flushImmediately && _profilesDirty)
+            {
+                SaveNetworkProfilesToDisk();
+            }
+        }
+
         public DeviceNote LookupNote(string mac, string ip)
         {
             DeviceNote dn;
@@ -3769,6 +4204,25 @@ namespace LanGuardian
                             string ip = q.ContainsKey("ip") ? q["ip"] : "";
                             SendJson(stream, _engine.ProbeHostDeep(ip));
                         }
+                        else if (path == "/api/network-profiles")
+                        {
+                            var q = ParseQuery(query);
+                            bool dl = q.ContainsKey("download") && q["download"] == "1";
+                            string json = _engine.BuildNetworkProfilesJson();
+                            if (dl)
+                            {
+                                byte[] body = Encoding.UTF8.GetBytes(json);
+                                string fname = "LanGuardian_NetworkProfiles_" + DateTime.Now.ToString("yyyy-MM-dd") + ".json";
+                                string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Disposition: attachment; filename=\"" + fname + "\"\r\nCache-Control: no-cache\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n";
+                                byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
+                                stream.Write(hdrBytes, 0, hdrBytes.Length);
+                                stream.Write(body, 0, body.Length);
+                            }
+                            else
+                            {
+                                SendJson(stream, json);
+                            }
+                        }
                         else if (path == "/api/notes")
                         {
                             var q = ParseQuery(query);
@@ -3850,6 +4304,9 @@ namespace LanGuardian
 
             sb.Append("{");
             sb.AppendFormat("\"version\":\"{0}\",", Esc(MonitorEngine.AppVersion));
+            sb.AppendFormat("\"networkProfileCount\":{0},\"currentProfileId\":\"{1}\",",
+                _engine.NetworkProfiles.Count,
+                Esc(_engine.ActiveDataset != null ? (_engine.ActiveDataset.MatchedProfileId ?? "") : ""));
             sb.AppendFormat("\"time\":\"{0}\",", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             sb.AppendFormat("\"healthScore\":{0},", score);
             sb.AppendFormat("\"paused\":{0},", _engine.IsPaused ? "true" : "false");
@@ -4232,6 +4689,7 @@ tr:hover { background: rgba(56,189,248,0.08); }
       <span id='nicPillText'>📡 网卡与网段</span>
       <span id='nicPillArrow'>▾</span>
     </button>
+    <button id='btnNetProfiles' class='secondary' onclick='openNetworkProfilesModal()' title='查看本机运行过的所有网络记录与核心设备 MAC 档案'>🗂️ 网络档案 <span id='netProfileCountBadge' style='font-size:11px;opacity:0.85;'>(0)</span></button>
     <button id='btnPauseToggle' class='secondary' onclick='togglePause()' style='border-color:#f59e0b;color:#fcd34d;' title='全局暂停或恢复所有物理网卡抓包'>⏸️ 暂停</button>
     <button class='secondary' onclick='triggerScan()' title='主动扫描当前选中网卡的局域网设备（纯二层无IP口无需扫盘）'>🔎 扫描</button>
     <button class='secondary' onclick='resetAllStats()' title='仅重置当前选中网卡的实时数据集（不影响其他网卡与按天日志）'>🔄 重置</button>
@@ -4995,6 +5453,8 @@ async function fetchStatus() {
 function renderStatus(d) {
   const verEl = document.getElementById('versionBadge');
   if (verEl && d.version) verEl.textContent = d.version;
+  const npBadge = document.getElementById('netProfileCountBadge');
+  if (npBadge && typeof d.networkProfileCount === 'number') npBadge.textContent = '(' + d.networkProfileCount + ')';
   renderNicPanel(d);
   const badgeEl = document.getElementById('engineBadge');
   badgeEl.textContent = d.captureEngine;
@@ -6586,11 +7046,130 @@ function initTrendEvents() {
 
 window.addEventListener('resize', () => { resizeTopoCanvas(); if (currentTab === 'trend') renderHostTrend(); });
 initTopoEvents();
+let _netProfileCache = null;
+let _selectedProfileId = '';
+
+async function openNetworkProfilesModal() {
+  const modal = document.getElementById('netProfilesModal');
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  document.getElementById('npListBox').innerHTML = '<div style=\'color:var(--muted);padding:12px;\'>正在加载历史网络档案...</div>';
+  try {
+    const r = await fetch('/api/network-profiles');
+    _netProfileCache = await r.json();
+    const profs = (_netProfileCache && _netProfileCache.profiles) || [];
+    if (!_selectedProfileId || !profs.some(p => p.id === _selectedProfileId)) {
+      _selectedProfileId = (_netProfileCache && _netProfileCache.currentProfileId) || (profs[0] ? profs[0].id : '');
+    }
+    renderNetworkProfilesModal();
+  } catch (e) {
+    document.getElementById('npListBox').innerHTML = '<div style=\'color:#f87171;padding:12px;\'>加载失败: ' + e + '</div>';
+  }
+}
+
+function closeNetworkProfilesModal() {
+  const modal = document.getElementById('netProfilesModal');
+  if (modal) modal.classList.add('hidden');
+}
+
+function selectNetProfile(pid) {
+  _selectedProfileId = pid;
+  renderNetworkProfilesModal();
+}
+
+function _npEsc(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/""/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function renderNetworkProfilesModal() {
+  const data = _netProfileCache || { profiles: [], devices: [], currentProfileId: '' };
+  const profs = data.profiles || [];
+  const devs = data.devices || [];
+  const curId = data.currentProfileId || '';
+  const listBox = document.getElementById('npListBox');
+  const devBody = document.getElementById('npDevTbody');
+  const devTitle = document.getElementById('npDevTitle');
+  if (!profs.length) {
+    listBox.innerHTML = '<div style=\'color:var(--muted);padding:12px;\'>暂无历史网络记录（探针识别到网关与核心设备后约 30 秒自动归档）。</div>';
+    devTitle.textContent = '核心设备 MAC 清单';
+    devBody.innerHTML = '<tr><td colspan=\'6\' style=\'text-align:center;color:var(--muted);padding:16px;\'>暂无数据</td></tr>';
+    return;
+  }
+  listBox.innerHTML = profs.map((p, idx) => {
+    const isSel = p.id === _selectedProfileId;
+    const isCur = p.id === curId;
+    const border = isSel ? '1px solid #38bdf8' : '1px solid rgba(255,255,255,0.1)';
+    const bg = isSel ? 'rgba(56,189,248,0.14)' : 'rgba(15,23,42,0.55)';
+    return `<div onclick='selectNetProfile(_netProfileCache.profiles[${idx}].id)' style='cursor:pointer;border:${border};background:${bg};border-radius:10px;padding:10px 12px;min-width:250px;flex:1 1 260px;'>`
+      + `<div style='display:flex;justify-content:space-between;align-items:center;gap:6px;'>`
+      + `<b style='color:#fff;font-size:13.5px;'>${_npEsc(p.cidr || p.id)}</b>`
+      + (isCur ? `<span style='font-size:11px;padding:2px 7px;border-radius:999px;background:rgba(34,197,94,0.2);color:#4ade80;border:1px solid rgba(34,197,94,0.4);'>当前所在</span>` : `<span style='font-size:11px;color:var(--muted);'>第 ${_npEsc(p.visitCount)} 次接入</span>`)
+      + `</div>`
+      + `<div style='font-size:12px;color:#cbd5e1;margin-top:4px;'>网关: <span class='mono'>${_npEsc(p.gatewayIp)}</span> (<span class='mono'>${_npEsc(p.gatewayMac)}</span>)</div>`
+      + `<div style='font-size:11.5px;color:var(--muted);margin-top:2px;'>厂商: ${_npEsc(p.gatewayVendor || '-')} | 网卡: ${_npEsc(p.adapterName || '-')}</div>`
+      + `<div style='font-size:11px;color:var(--muted);margin-top:4px;'>核心设备: <b style='color:#38bdf8;'>${_npEsc(p.keyDeviceCount)}</b> 台 | 最近: ${_npEsc(p.lastSeen)}</div>`
+      + `</div>`;
+  }).join('');
+
+  const selProf = profs.find(p => p.id === _selectedProfileId) || profs[0];
+  const selDevs = devs.filter(d => d.profileId === selProf.id);
+  devTitle.textContent = `核心设备 MAC 清单 — ${selProf.cidr} (${selDevs.length} 台 | 首次记录: ${selProf.firstSeen})`;
+  if (!selDevs.length) {
+    devBody.innerHTML = '<tr><td colspan=\'6\' style=\'text-align:center;color:var(--muted);padding:16px;\'>该网络暂未记录核心设备</td></tr>';
+    return;
+  }
+  const roleMap = { gateway: '网关', netdev: '网络设备/AP', nas: 'NAS/存储', camera: '监控', printer: '打印机', pc: '终端', mobile: '移动' };
+  devBody.innerHTML = selDevs.map(d => `<tr>`
+    + `<td class='mono'>${_npEsc(d.ip)}</td>`
+    + `<td class='mono'>${_npEsc(d.mac)}</td>`
+    + `<td>${_npEsc(roleMap[d.role] || d.role)}</td>`
+    + `<td>${_npEsc(d.vendor || '-')}</td>`
+    + `<td>${_npEsc(d.hostname || '-')}</td>`
+    + `<td style='font-size:12px;color:var(--muted);'>${_npEsc(d.lastSeen)}</td>`
+    + `</tr>`).join('');
+}
+
 initTrendEvents();
 requestAnimationFrame(drawTopologyFrame);
 fetchStatus();
 setInterval(fetchStatus, 1000);
 </script>
+
+<div id='netProfilesModal' class='hidden' onclick='if(event.target===this)closeNetworkProfilesModal()' style='position:fixed;inset:0;background:rgba(2,6,23,0.75);backdrop-filter:blur(4px);z-index:9999;display:flex;align-items:center;justify-content:center;padding:18px;'>
+  <div style='background:#0f172a;border:1px solid rgba(148,163,184,0.25);border-radius:14px;width:min(980px,95vw);max-height:86vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,0.6);'>
+    <div style='padding:14px 18px;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;justify-content:space-between;align-items:center;gap:10px;'>
+      <div>
+        <b style='font-size:15px;color:#fff;'>🗂️ 历史运行网络与核心设备 MAC 档案</b>
+        <div style='font-size:12px;color:var(--muted);margin-top:2px;'>自动持久化保存在 network_profiles.json；再次接入已知网络时自动热恢复网关与核心设备身份</div>
+      </div>
+      <div style='display:flex;gap:8px;'>
+        <button class='secondary' style='padding:5px 10px;font-size:12px;' onclick='window.open(""/api/network-profiles?download=1"",""_blank"")'>📥 导出 JSON</button>
+        <button class='secondary' style='padding:5px 10px;font-size:12px;' onclick='closeNetworkProfilesModal()'>✕ 关闭</button>
+      </div>
+    </div>
+    <div style='padding:14px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:14px;'>
+      <div id='npListBox' style='display:flex;flex-wrap:wrap;gap:10px;'></div>
+      <div>
+        <div id='npDevTitle' style='font-size:13px;font-weight:600;color:#e2e8f0;margin-bottom:8px;'>核心设备 MAC 清单</div>
+        <div style='overflow-x:auto;border:1px solid rgba(255,255,255,0.08);border-radius:8px;'>
+          <table style='width:100%;border-collapse:collapse;font-size:12.5px;'>
+            <thead>
+              <tr style='background:rgba(30,41,59,0.8);text-align:left;'>
+                <th style='padding:8px 10px;'>最近 IP</th>
+                <th style='padding:8px 10px;'>MAC 地址</th>
+                <th style='padding:8px 10px;'>角色</th>
+                <th style='padding:8px 10px;'>厂商</th>
+                <th style='padding:8px 10px;'>主机名</th>
+                <th style='padding:8px 10px;'>最近记录</th>
+              </tr>
+            </thead>
+            <tbody id='npDevTbody'></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 </body>
 </html>";
         }

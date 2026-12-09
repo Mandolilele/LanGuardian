@@ -1,4 +1,4 @@
-# LanGuardian (`v2.0.3`)
+# LanGuardian (`v2.0.4`)
 
 **Windows 局域网实时状况检测、交互式网络拓扑透视、双物理网段串线排查与自动化故障诊断中心**
 
@@ -81,6 +81,7 @@
 | `GET /api/log-file?date=YYYY-MM-DD[&download=1]` | 在线读取或下载指定日期的完整流水日志 |
 | `GET /api/send-msg?ip=...&msg=...[&user=...&pass=...]` | 向目标 Windows 节点推送桌面弹窗消息（原生 `wtsapi32.dll`，支持可选管理员凭据） |
 | `GET /api/probe-host?ip=...` | 主动深度侦察目标节点（NetBIOS / DNS / 开放端口 / Web 页面标题） |
+| `GET /api/network-profiles[?download=1]` | 获取或下载本机历史运行过的网络档案与核心基础设施设备 MAC 清单（`network_profiles.json`） |
 | `GET /api/notes[?download=1]` | 获取或下载所有按 MAC 绑定的设备备注 JSON（`LanGuardian_Notes.json`） |
 | `GET /api/note-save?mac=...&ip=...&alias=...&owner=...&location=...&note=...` | 新增、更新或清除单台设备的永久备注 |
 | `POST /api/notes/import[?mode=merge\|replace]` | 导入外部设备备注 JSON（默认合并模式，便于多门店/后续中心服务器互通） |
@@ -102,6 +103,11 @@
 
 ## 6. 版本更新日志（Changelog）
 
+* **`v2.0.4`**：**新增「历史运行网络与核心设备 MAC 档案（`network_profiles.json`）」与重置零误报修复**：
+  * 自动持久化记录本机运行过的每一个物理网络（CIDR 网段、网关 IP/MAC/厂商、接入网卡、首次/最近时间、接入次数）以及该网络的核心基础设施设备 MAC（网关、AP/交换机、NAS、监控、打印机及带备注设备）；
+  * 探针重启或再次接入曾运行过的网络时，秒级热恢复网关 IP/MAC 与已知核心设备主机名，大幅提升识别效率；
+  * 修复纯二层无 IP 镜像口手动点击「🔄 重置」后因 `ActiveCidr` 残留导致无法重学网关、进而把网关 MAC 误报为终端 `ARP_CONFLICT` 的 Bug；
+  * 顶部控制栏新增 **「🗂️ 网络档案」** 弹窗，可按历史网络切换浏览已记忆的核心设备 MAC 清单并一键导出 JSON；同时兼容原生 `.NET Framework 4.0 csc.exe` 零依赖编译。
 * **`v2.0.3`**：修复端口镜像 + 无线集中转发场景下主网关 MAC 尚未锁定时终端误沾网关 MAC 导致的品牌误标与假 `ARP_CONFLICT` 告警（新增 `ScrubGatewayMacFromEndpoints` 网关 MAC 自动回溯清洗）；扩充 H3C AP 前缀（`5C:C9:99` / `EC:DA:59` / `00:DD:B6`）并自动归类为网络设备图标。
 * **`v2.0.2`**：拓扑图节点下方新增第 3 行浅蓝品牌标签（自动提取识别出的设备厂商/品牌，避免与主机名或备注重复时冗余展示），并扩充 H3C / 华为 / 戴尔 / 爱普生 / 小米 / 绿米 / 小度等高频 OUI 厂商库。
 * **`v2.0.1`**：修复 mDNS（UDP 5353）未校验 `QR=1` 导致把“查询他人名称的客户端”误标为对方主机名的 Bug，新增标准 mDNS Answer 应答宣告解析；内置 OUI 库补齐 Synology（群晖）与 QNAP（威联通）NAS 厂商前缀；去除抽屉中与顶栏重复的“重置当前卡”按钮。
