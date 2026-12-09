@@ -475,7 +475,7 @@ namespace LanGuardian
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v2.0.5";
+        public const string AppVersion = "v2.0.6";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
@@ -1699,12 +1699,13 @@ namespace LanGuardian
             byte op = buf[offset]; // 1 = BOOTREQUEST (Client), 2 = BOOTREPLY (Server Offer/ACK)
             if (op == 1)
             {
-                // Parse DHCP Client Request: chaddr (client MAC) + Option 12 (Hostname) + Option 60 (Vendor Class) + Option 50 (Requested IP)
+                // Parse DHCP Client Request: chaddr (client MAC) + Option 12 (Hostname) + Option 60 (Vendor Class)
+                // NOTE: Never bind Option 50 (Requested IP) via GetOrAddHost — it is only an unapproved probe
+                // and may belong to another active device (e.g., AP/camera), which would cause false ARP_CONFLICT.
                 string chaddrMac = FormatMac(buf, offset + 28);
                 if (!IsValidUnicastMac(chaddrMac)) chaddrMac = srcMac;
                 string dhcpHost = "";
                 string dhcpVendor = "";
-                string reqIp = "";
                 // Verify DHCP magic cookie 99.130.83.99 (0x63 0x82 0x53 0x63) at offset+236
                 if (len > 240 && buf[offset + 236] == 0x63 && buf[offset + 237] == 0x82 && buf[offset + 238] == 0x53 && buf[offset + 239] == 0x63)
                 {
@@ -1726,21 +1727,14 @@ namespace LanGuardian
                         {
                             dhcpVendor = Encoding.ASCII.GetString(buf, pos, optLen).Trim('\0', ' ');
                         }
-                        else if (optCode == 50 && optLen == 4) // Requested IP
-                        {
-                            reqIp = string.Format("{0}.{1}.{2}.{3}", buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]);
-                        }
                         pos += optLen;
                     }
                 }
                 if (!string.IsNullOrEmpty(dhcpHost))
                 {
                     if (IsValidUnicastMac(chaddrMac)) MacToObservedHostname[chaddrMac] = dhcpHost;
-                    HostStats target = srcHost;
-                    if (target == null && !string.IsNullOrEmpty(reqIp) && ds.IsInSubnet(reqIp))
-                    {
-                        target = GetOrAddHost(ds, reqIp, chaddrMac);
-                    }
+                    HostStats target = (srcHost != null && IsValidUnicastMac(chaddrMac) &&
+                        string.Equals(srcHost.Mac, chaddrMac, StringComparison.OrdinalIgnoreCase)) ? srcHost : null;
                     if (target == null && IsValidUnicastMac(chaddrMac))
                     {
                         target = ds.Hosts.Values.FirstOrDefault(x => string.Equals(x.Mac, chaddrMac, StringComparison.OrdinalIgnoreCase));
