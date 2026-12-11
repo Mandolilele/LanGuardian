@@ -81,14 +81,17 @@ namespace LanGuardian
         public double SynRate = 0;
         public double RetransRatePct = 0;
 
-        // Historical MACs seen for this IP (to detect ARP conflict / spoofing)
+        // Historical MACs seen for this IP within sliding window (to detect ARP conflict / spoofing)
         public ConcurrentDictionary<string, DateTime> SeenMacs = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        // Recent MAC flip-flop timestamps within 120s window (distinguishes true A<->B conflict from one-way DHCP handoff A->B)
+        public ConcurrentQueue<DateTime> MacFlipTimes = new ConcurrentQueue<DateTime>();
+        public string LastSeenMac = "";
         // Recent target ports & IPs (to detect port scanning)
         public ConcurrentDictionary<string, DateTime> RecentSynTargets = new ConcurrentDictionary<string, DateTime>();
         // Recent domains / SNI / ports
         public ConcurrentQueue<string> RecentActivities = new ConcurrentQueue<string>();
-        // Recent TCP sequence tracking for lightweight retransmission detection
-        public ConcurrentDictionary<ulong, uint> FlowMaxSeq = new ConcurrentDictionary<ulong, uint>();
+        // Recent TCP sequence tracking (maxSeq, lastUtcTicks) for lightweight retransmission detection
+        public ConcurrentDictionary<ulong, Tuple<uint, long>> FlowMaxSeq = new ConcurrentDictionary<ulong, Tuple<uint, long>>();
 
         public void AddActivity(string act)
         {
@@ -403,6 +406,7 @@ namespace LanGuardian
         public double LivePps = 0;
         public double LiveKBps = 0;
         public ConcurrentDictionary<string, string> SeenMacToIp = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public ConcurrentDictionary<string, DateTime> SeenMacLastSeen = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, int> ObservedSubnets = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         private const int MirrorDedupSize = 1024;
@@ -453,6 +457,7 @@ namespace LanGuardian
             Alerts.Clear();
             ActiveLinks.Clear();
             SeenMacToIp.Clear();
+            SeenMacLastSeen.Clear();
             ObservedSubnets.Clear();
             TrafficPoint tp;
             while (History.TryDequeue(out tp)) { }
@@ -475,7 +480,7 @@ namespace LanGuardian
 
     public class MonitorEngine
     {
-        public const string AppVersion = "v2.0.6";
+        public const string AppVersion = "v2.0.7";
         public string LogDirectory = "";
         private readonly object _logLock = new object();
         private readonly object _notesLock = new object();
@@ -1233,13 +1238,22 @@ namespace LanGuardian
             {
                 if (!string.IsNullOrEmpty(srcIp) && srcIp != "0.0.0.0" && IsPrivateOrLocalIp(srcIp))
                 {
-                    if (ds.SeenMacToIp.Count < 512) ds.SeenMacToIp[srcMac] = srcIp;
+                    if (ds.SeenMacToIp.Count < 512 || ds.SeenMacToIp.ContainsKey(srcMac))
+                    {
+                        ds.SeenMacToIp[srcMac] = srcIp;
+                        ds.SeenMacLastSeen[srcMac] = DateTime.Now;
+                    }
                     string sub24 = srcIp.Substring(0, srcIp.LastIndexOf('.')) + ".0/24";
                     ds.ObservedSubnets.AddOrUpdate(sub24, 1, (k, v) => v + 1);
                 }
                 else if (ds.SeenMacToIp.Count < 512 && !ds.SeenMacToIp.ContainsKey(srcMac))
                 {
                     ds.SeenMacToIp[srcMac] = "";
+                    ds.SeenMacLastSeen[srcMac] = DateTime.Now;
+                }
+                else if (ds.SeenMacToIp.ContainsKey(srcMac))
+                {
+                    ds.SeenMacLastSeen[srcMac] = DateTime.Now;
                 }
             }
 
@@ -1551,13 +1565,24 @@ namespace LanGuardian
                     Interlocked.Increment(ref srcHost.TcpZeroWinPkts);
                 }
 
-                // Lightweight TCP Retransmission detection for data packets (separate LAN physical link vs WAN)
+                // Reset flow sequence tracking on fresh TCP SYN so OS ephemeral port reuse never causes false retransmissions
+                if (syn && !involvesProbeWeb)
+                {
+                    ulong synFlowKey = ComputeFlowKey(srcIp, dstIp, srcPort, dstPort);
+                    Tuple<uint, long> _oldF;
+                    srcHost.FlowMaxSeq.TryRemove(synFlowKey, out _oldF);
+                }
+
+                // Lightweight TCP Retransmission detection for data packets (separate LAN physical link vs WAN, 60s flow timeout)
                 if (tcpDataLen > 0 && !involvesProbeWeb)
                 {
                     ulong flowKey = ComputeFlowKey(srcIp, dstIp, srcPort, dstPort);
-                    uint prevMax;
-                    if (srcHost.FlowMaxSeq.TryGetValue(flowKey, out prevMax))
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    Tuple<uint, long> prevFlow;
+                    if (srcHost.FlowMaxSeq.TryGetValue(flowKey, out prevFlow) &&
+                        (nowTicks - prevFlow.Item2) < TimeSpan.TicksPerSecond * 60)
                     {
+                        uint prevMax = prevFlow.Item1;
                         int diff = (int)(seq - prevMax);
                         if (diff < 0 && diff > -65536)
                         {
@@ -1566,13 +1591,13 @@ namespace LanGuardian
                         }
                         else if (diff > 0)
                         {
-                            srcHost.FlowMaxSeq[flowKey] = seq;
+                            srcHost.FlowMaxSeq[flowKey] = Tuple.Create(seq, nowTicks);
                         }
                     }
                     else
                     {
                         if (srcHost.FlowMaxSeq.Count > 512) srcHost.FlowMaxSeq.Clear();
-                        srcHost.FlowMaxSeq[flowKey] = seq;
+                        srcHost.FlowMaxSeq[flowKey] = Tuple.Create(seq, nowTicks);
                     }
 
                     // Extract TLS ClientHello SNI or HTTP Host
@@ -1887,12 +1912,38 @@ namespace LanGuardian
                             foreach (var hh in ds.Hosts.Values)
                             {
                                 RecordGhostSnapshot(ds, hh);
+                                // Periodically prune stale >30s SYN targets to prevent slow buildup on long-lived hosts
+                                if (hh.RecentSynTargets.Count > 0)
+                                {
+                                    var synCut = nowDt.AddSeconds(-30);
+                                    foreach (var sk in hh.RecentSynTargets.Keys.ToList())
+                                    {
+                                        DateTime sdt;
+                                        if (hh.RecentSynTargets.TryGetValue(sk, out sdt) && sdt < synCut)
+                                        {
+                                            DateTime _rmS;
+                                            hh.RecentSynTargets.TryRemove(sk, out _rmS);
+                                        }
+                                    }
+                                }
                                 string r = InferRole(hh);
                                 if (r == "rogue") cntRogue++;
                                 else if (r == "mobile") cntMob++;
                                 else if (r == "camera") cntCam++;
                                 else if (r == "gateway" || r == "netdev" || r == "nas") cntNet++;
                                 else cntPc++;
+                            }
+                            // Prune stale >5min MACs from SeenMacToIp so roaming laptops don't trigger false CROSS_WIRE_LEAK
+                            var macCut = nowDt.AddMinutes(-5);
+                            foreach (var mk in ds.SeenMacLastSeen.ToArray())
+                            {
+                                if (mk.Value < macCut)
+                                {
+                                    DateTime _rmMt;
+                                    string _rmMi;
+                                    ds.SeenMacLastSeen.TryRemove(mk.Key, out _rmMt);
+                                    ds.SeenMacToIp.TryRemove(mk.Key, out _rmMi);
+                                }
                             }
                             ds.HostTrendHistory.Enqueue(new HostTrendPoint
                             {
@@ -1986,8 +2037,26 @@ namespace LanGuardian
                 );
             }
 
-            // 2. ARP Spoofing / IP Conflict (Multiple MACs claiming the same IP)
+            // 2. ARP Spoofing / IP Conflict (Sliding 120s window + flip-flop hysteresis to distinguish real conflict from normal DHCP lease rotation)
             if (h.SeenMacs.Count > 1)
+            {
+                var macWindowCutoff = DateTime.Now.AddSeconds(-120);
+                foreach (var mkv in h.SeenMacs.ToArray())
+                {
+                    if (mkv.Value < macWindowCutoff && !string.Equals(mkv.Key, h.Mac, StringComparison.OrdinalIgnoreCase))
+                    {
+                        DateTime _oldMt;
+                        h.SeenMacs.TryRemove(mkv.Key, out _oldMt);
+                    }
+                }
+                DateTime ftPeek;
+                while (h.MacFlipTimes.TryPeek(out ftPeek) && ftPeek < macWindowCutoff)
+                {
+                    DateTime _oldFt;
+                    h.MacFlipTimes.TryDequeue(out _oldFt);
+                }
+            }
+            if (h.SeenMacs.Count > 1 && h.MacFlipTimes.Count >= 2)
             {
                 string macList = string.Join(", ", h.SeenMacs.Keys);
                 RaiseAlert(
@@ -1999,12 +2068,21 @@ namespace LanGuardian
                     h.Ip,
                     h.Mac,
                     h.Vendor,
-                    string.Format("IP 地址 {0} 在局域网中同时对应了多个不同的 MAC 地址: {1}。", h.Ip, macList),
-                    "两台机器配置了相同的静态 IP，或内网存在私接 DHCP / ARP 欺骗攻击程序。如果冲突的 IP 是网关 (" + ds.Adapter.Gateway + ")，会导致全网间歇性断网！",
+                    string.Format("IP 地址 {0} 在最近 2 分钟内被多个 MAC 地址交替争抢 ({1} 次切换): {2}。", h.Ip, h.MacFlipTimes.Count, macList),
+                    "两台机器同时在线配置了相同的静态 IP，或内网存在私接 DHCP / ARP 欺骗攻击程序（已自动排除正常的 DHCP 租约单向轮换）。如果冲突的 IP 是网关 (" + ds.Adapter.Gateway + ")，会导致全网间歇性断网！",
                     "1. 检查上述 MAC 对应的终端，将静态 IP 改为自动获取 (DHCP)；2. 在主路由器上开启 IP-MAC 绑定与免费 ARP 广播防护。",
                     "进入维盟后台：【防御配置】->【ARP管理】->【ARP绑定】将正常设备的 IP 与 MAC 设为静态绑定，并在【ARP防御】开启自动发送免费 ARP。",
                     "进入 TP-LINK 后台：【安全管理】->【ARP防护】->【IP-MAC绑定】勾选正常设备一键导入绑定，并开启【ARP防护】。"
                 );
+            }
+            else if (h.SeenMacs.Count <= 1)
+            {
+                AnomalyAlert _rmConf;
+                if (ds.Alerts.TryRemove("ARP_CONFLICT_" + h.Ip, out _rmConf))
+                {
+                    WriteLog("RECOVER", string.Format("[{0}] IP 冲突已自动消退(旧 MAC 超过2分钟未再出现): {1} (当前唯一 MAC: {2})",
+                        ds.Adapter.Name, h.Ip, h.Mac));
+                }
             }
 
             // 3. Broadcast / ARP Scan Storm (skip probe's own physical IPs so self-discovery never self-alerts)
@@ -2881,7 +2959,18 @@ namespace LanGuardian
                     // Only record MAC for ARP conflict check if this IP is in our local subnet
                     if (h.IsLocalSubnet)
                     {
-                        h.SeenMacs[normMac] = DateTime.Now;
+                        var nowMac = DateTime.Now;
+                        if (!string.IsNullOrEmpty(h.LastSeenMac) && !string.Equals(h.LastSeenMac, normMac, StringComparison.OrdinalIgnoreCase))
+                        {
+                            h.MacFlipTimes.Enqueue(nowMac);
+                            while (h.MacFlipTimes.Count > 32)
+                            {
+                                DateTime _dropFt;
+                                h.MacFlipTimes.TryDequeue(out _dropFt);
+                            }
+                        }
+                        h.LastSeenMac = normMac;
+                        h.SeenMacs[normMac] = nowMac;
                     }
                 }
             }
